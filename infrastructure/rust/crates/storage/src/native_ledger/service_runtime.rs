@@ -8,7 +8,7 @@ use super::{
 
 #[derive(Clone)]
 pub struct NativeRuntime {
-    security: NativeSecurity,
+    pub(super) security: NativeSecurity,
     business: NativeBusiness,
 }
 #[derive(Clone, Copy)]

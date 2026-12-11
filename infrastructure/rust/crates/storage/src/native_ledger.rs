@@ -5,6 +5,7 @@
 //! not the OIDC path; never expose this module through a public HTTP handler.
 use crate::config::Database;
 pub mod bank;
+mod customer_recovery;
 pub mod security;
 pub mod service_runtime;
 use serde_json::{json, Value};

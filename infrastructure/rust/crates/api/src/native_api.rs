@@ -1,7 +1,7 @@
-//! Explicit loopback-only native sandbox. v3 writes stay fail closed.
+//! Explicit loopback-only native sandbox. v3 money movement stays fail closed.
 use axum::{
     body::{to_bytes, Body},
-    extract::{Request, State},
+    extract::{Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -108,6 +108,10 @@ pub fn router(state: NativeState) -> Router {
         .route("/health/ready", get(ready))
         .route("/health/migration", get(migration))
         .route("/v3/accounts", get(accounts))
+        .route("/v3/accounts/{account_id}/activity", get(customer_activity))
+        .route("/v3/invoices/{invoice_id}/receipt", get(customer_receipt))
+        .route("/v3/transfers/resolution", post(resolve_transfer))
+        .route("/v3/transfers/cancel", post(cancel_transfer))
         .route("/native/v1/accounts", get(accounts))
         .route("/native/v1/cards", get(cards))
         .route("/native/v1/services", get(services))
@@ -169,6 +173,100 @@ async fn service_accounts(State(s): State<NativeState>, h: HeaderMap) -> Respons
 }
 async fn activity(State(s): State<NativeState>, h: HeaderMap) -> Response {
     read(s, h, View::BankActivity).await
+}
+async fn customer_activity(
+    State(s): State<NativeState>,
+    Path(account): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    let t = match token(&h) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match s.runtime.customer_activity(t, &account).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => s.fail(e),
+    }
+}
+async fn customer_receipt(
+    State(s): State<NativeState>,
+    Path(invoice): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    let t = match token(&h) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match s.runtime.customer_receipt(t, &invoice).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => s.fail(e),
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recovery {
+    source: String,
+    target: String,
+    amount: i64,
+    idempotency: String,
+}
+async fn resolve_transfer(State(s): State<NativeState>, request: Request) -> Response {
+    recovery(s, request, false).await
+}
+async fn cancel_transfer(State(s): State<NativeState>, request: Request) -> Response {
+    recovery(s, request, true).await
+}
+async fn recovery(s: NativeState, request: Request, cancel: bool) -> Response {
+    let (parts, body) = request.into_parts();
+    let t = match token(&parts.headers) {
+        Ok(v) => v.to_owned(),
+        Err(r) => return r,
+    };
+    if parts.headers.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            != Some("application/json")
+    {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required");
+    }
+    let bytes = match tokio::time::timeout(Duration::from_secs(2), to_bytes(body, 4096)).await {
+        Ok(Ok(v)) => v,
+        _ => return error(StatusCode::BAD_REQUEST, "invalid_body"),
+    };
+    let d: Recovery = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_body"),
+    };
+    let permit = match s.slots.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return error(StatusCode::TOO_MANY_REQUESTS, "busy"),
+    };
+    let state = s.clone();
+    // Keep the slot even if the caller disconnects during cancellation commit.
+    match tokio::spawn(async move {
+        let _permit = permit;
+        if state.stopped.load(Ordering::SeqCst) {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "reconciliation_required");
+        }
+        match state.runtime.resolve_transfer(&t, &d.source, &d.target, d.amount, &d.idempotency, cancel).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => state.fail(e),
+        }
+    }).await {
+        Ok(r) => r,
+        Err(_) => {
+            s.stopped.store(true, Ordering::SeqCst);
+            error(StatusCode::SERVICE_UNAVAILABLE, "reconciliation_required")
+        }
+    }
+}
+
+// Only exact route shapes are admitted. Other v3 paths remain fail closed.
+fn v3_read_path(path: &str) -> bool {
+    if path == "/v3/accounts" {
+        return true;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    matches!(segments.as_slice(), ["", "v3", "accounts", id, "activity"] | ["", "v3", "invoices", id, "receipt"] if !id.is_empty())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -286,10 +384,12 @@ async fn boundary(State(s): State<NativeState>, request: Request, next: Next) ->
     let path = request.uri().path();
     let transfer = path == "/native/v1/transfers" && request.method() == Method::POST;
     let revoke = path == "/native/v1/session/revoke" && request.method() == Method::POST;
+    let recovery = matches!(path, "/v3/transfers/resolution" | "/v3/transfers/cancel")
+        && request.method() == Method::POST;
     // Writes acquire their own permit in a detached task; reads share the
     // same bound. Liveness and static migration status need no database.
     let _read_permit =
-        if !transfer && !revoke && !matches!(path, "/health/live" | "/health/migration") {
+        if !transfer && !revoke && !recovery && !matches!(path, "/health/live" | "/health/migration") {
             match s.slots.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
                 Err(_) => {
@@ -319,10 +419,10 @@ async fn boundary(State(s): State<NativeState>, request: Request, next: Next) ->
     {
         error(StatusCode::SERVICE_UNAVAILABLE, "reconciliation_required")
     } else if path.starts_with("/v3/")
-        && (path != "/v3/accounts" || request.method() != Method::GET)
+        && !(recovery || (v3_read_path(path) && request.method() == Method::GET))
     {
         error(StatusCode::SERVICE_UNAVAILABLE, "rust_v3_parity_incomplete")
-    } else if transfer {
+    } else if transfer || recovery {
         next.run(request).await
     } else {
         let (parts, body) = request.into_parts();

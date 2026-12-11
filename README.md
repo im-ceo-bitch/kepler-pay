@@ -225,3 +225,7 @@ See [release notes](docs/RELEASE_V43_RU.md). This is not 1.0.0: the native candi
 
 ## CI repair revision 0.43.0-r1
 See `docs/RELEASE_V43_R1_RU.md`. Candidate Cargo.lock from GitHub run 131927406720 is committed unchanged; repeat the full diagnostics workflow with locked dependencies. No runtime cutover.
+
+### 0.44.0 — Native Customer Recovery
+
+Четыре дополнительных маршрута v3 для истории, чеков, разрешения и отмены переводов в изолированном Rust runtime. См. [RELEASE_V44_RU.md](docs/RELEASE_V44_RU.md). Полный переход runtime не разрешён.

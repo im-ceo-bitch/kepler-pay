@@ -32,7 +32,7 @@ def status(root=ROOT, report=None):
         and report.get('required_pg_tests') == [t for _, _, t, _ in gate.PG_TESTS]
         and steps_ok)
     return {
-        'release': '0.43.0', 'target': '1.0.0',
+        'release': '0.44.0', 'target': '1.0.0',
         'rust_server_source_share_percent': inv['rust_source_share_percent'],
         'rust_share_target_met': inv['rust_source_share_percent'] >= 95,
         'python_v3_routes': inv['python_v3_routes'],

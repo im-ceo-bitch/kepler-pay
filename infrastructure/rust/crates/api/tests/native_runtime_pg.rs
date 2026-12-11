@@ -14,12 +14,24 @@ use spyderpay_storage::native_ledger::{
 use tower::ServiceExt;
 const A: &str = "00000000-0000-4000-8000-000000000011";
 const B: &str = "00000000-0000-4000-8000-000000000012";
+const TRANSFER_KEY: &str = "wallet-transfer-00000000-0000-4000-8000-000000000001";
+const CANCEL_KEY: &str = "wallet-transfer-00000000-0000-4000-8000-000000000002";
 async fn call(
     app: &Router,
     token: &str,
     method: &str,
     path: &str,
     body: Option<Value>,
+) -> (StatusCode, Value) {
+    call_with_key(app, token, method, path, body, TRANSFER_KEY).await
+}
+async fn call_with_key(
+    app: &Router,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    key: &str,
 ) -> (StatusCode, Value) {
     let mut b = Request::builder().method(method).uri(path);
     if !token.is_empty() {
@@ -28,7 +40,7 @@ async fn call(
     let body = if let Some(v) = body {
         b = b
             .header("content-type", "application/json")
-            .header("idempotency-key", "native-runtime-transfer-01");
+            .header("idempotency-key", key);
         Body::from(v.to_string())
     } else {
         Body::empty()
@@ -94,6 +106,23 @@ async fn native_runtime_http_and_shared_ledger() {
             .1["accounts"],
         json!([])
     );
+    let activity_path = format!("/v3/accounts/{A}/activity");
+    let (status, history) = call(&app, &alice, "GET", &activity_path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["account_id"], A);
+    let invoice = history["activity"].as_array().unwrap().iter()
+        .find_map(|row| row["invoice_id"].as_str()).unwrap();
+    let receipt_path = format!("/v3/invoices/{invoice}/receipt");
+    let (status, receipt) = call(&app, &alice, "GET", &receipt_path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["state"], "refunded");
+    assert_eq!(receipt["amount"], 4000);
+    assert_eq!(receipt["refunded_total"], 4000);
+    assert_eq!(receipt["payer_account"], A);
+    assert_eq!(call(&app, &bob, "GET", &activity_path, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, &bob, "GET", &receipt_path, None).await.0, StatusCode::NOT_FOUND);
+    let intent = json!({"source":A,"target":B,"amount":25000,"idempotency":TRANSFER_KEY});
+    assert_eq!(call(&app, &alice, "POST", "/v3/transfers/resolution", Some(intent.clone())).await.1["state"], "unresolved");
     let data = json!({"source":A,"target":B,"amount":25000});
     assert_eq!(
         call(
@@ -158,6 +187,18 @@ async fn native_runtime_http_and_shared_ledger() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(paid["amount"], 25000);
+    let cancelled = json!({"source":A,"target":B,"amount":25000,"idempotency":CANCEL_KEY});
+    assert_eq!(call(&app, &alice, "POST", "/v3/transfers/cancel", Some(cancelled.clone())).await.1["state"], "cancelled");
+    assert_eq!(call_with_key(&app, &alice, "POST", "/native/v1/transfers", Some(data.clone()), CANCEL_KEY).await.0, StatusCode::CONFLICT);
+    assert_eq!(call(&app, &alice, "POST", "/v3/transfers/resolution", Some(cancelled)).await.1["state"], "cancelled");
+    assert_eq!(call(&app, &bob, "POST", "/v3/transfers/resolution", Some(intent.clone())).await.0, StatusCode::NOT_FOUND);
+    let mismatch = json!({"source":A,"target":B,"amount":25001,"idempotency":TRANSFER_KEY});
+    assert_eq!(call(&app, &alice, "POST", "/v3/transfers/resolution", Some(mismatch)).await.0, StatusCode::CONFLICT);
+    let (status, result) = call(&app, &alice, "POST", "/v3/transfers/cancel", Some(intent.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["state"], "committed");
+    assert_eq!(result["journal_id"], paid["journal_id"]);
+
     drop(app);
     let app = router(NativeState::new(
         NativeRuntime::local(&dsn, [42; 32]).unwrap(),
@@ -174,6 +215,11 @@ async fn native_runtime_http_and_shared_ledger() {
         .1,
         paid
     );
+    let (status, recovered) = call(&app, &alice, "POST", "/v3/transfers/resolution", Some(intent)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recovered["journal_id"], paid["journal_id"]);
+    let (_, history) = call(&app, &alice, "GET", &activity_path, None).await;
+    assert!(history["activity"].as_array().unwrap().iter().any(|row| row["journal_id"] == paid["journal_id"] && row["amount"] == -25000));
     assert_eq!(
         call(&app, &bob, "GET", "/v3/accounts", None).await.1["accounts"][0]["balance"],
         125000

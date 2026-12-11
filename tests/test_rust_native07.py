@@ -23,7 +23,7 @@ def test_v3_approval_is_not_bypassed():
     assert not re.search(r'\.route\(\s*"/v3/transfers"', api)
     assert 'rust_v3_parity_incomplete' in api and 'cutover_allowed":false' in api
     assert 'run_due' not in api and 'reserve_movement' not in api and 'issue_customer' not in api
-    assert inventory(ROOT)['rust_matching_v3_routes'] == 1
+    assert inventory(ROOT)['rust_matching_v3_routes'] == 5
 
 
 def test_money_path_and_account_directory_are_session_scoped():
