@@ -9,17 +9,17 @@ migrate:
 
 .PHONY: rust-check rust-test rust-build rust-pg
 rust-check:
-	cargo check --manifest-path infrastructure/rust/Cargo.toml --workspace
+	cd infrastructure/rust && cargo check --locked --workspace --all-targets
 rust-test:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml --workspace
+	cd infrastructure/rust && cargo test --locked --workspace
 rust-build:
-	cargo build --manifest-path infrastructure/rust/Cargo.toml --workspace --release
+	cd infrastructure/rust && cargo build --locked --workspace --release
 rust-pg:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-api --test http_contract -- --ignored
+	cd infrastructure/rust && cargo test --locked -p spyderpay-api --test http_contract -- --ignored
 
 .PHONY: rust-ledger-pg rust-r02-vectors
 rust-ledger-pg:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-storage --test r02_pg -- --ignored
+	cd infrastructure/rust && cargo test --locked -p spyderpay-storage --test r02_pg -- --ignored
 rust-r02-vectors:
 	python -m pytest -q tests/test_rust_r02_vectors.py
 
@@ -27,28 +27,30 @@ rust-r02-vectors:
 rust-r03-vectors:
 	python -m pytest -q tests/test_rust_r03_vectors.py
 rust-r03-test:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-domain --test r03
+	cd infrastructure/rust && cargo test --locked -p spyderpay-domain --test r03
 
 .PHONY: rust-r04-vectors rust-r04-test
 rust-r04-vectors:
 	python -m pytest -q tests/test_rust_r04_vectors.py
 rust-r04-test:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-domain --test r04
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-domain --lib recurring_business
+	cd infrastructure/rust && cargo test --locked -p spyderpay-domain --test r04
+	cd infrastructure/rust && cargo test --locked -p spyderpay-domain --lib recurring_business
 
 .PHONY: rust-r05-test
 rust-r05-test:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-domain --test r05
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-domain --lib security
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-storage --test r05_checkpoint
+	cd infrastructure/rust && cargo test --locked -p spyderpay-domain --test r05
+	cd infrastructure/rust && cargo test --locked -p spyderpay-domain --lib security
+	cd infrastructure/rust && cargo test --locked -p spyderpay-storage --test r05_checkpoint
 
 .PHONY: rust-r06-pg rust-acceptance
 rust-r06-pg:
-	cargo test --manifest-path infrastructure/rust/Cargo.toml -p spyderpay-storage --test r06_runtime_pg -- --ignored
+	cd infrastructure/rust && cargo test --locked -p spyderpay-storage --test r06_runtime_pg -- --ignored
 rust-acceptance:
 	python -m pytest -q tests/test_rust_r02_vectors.py tests/test_rust_r03_vectors.py tests/test_rust_r04_vectors.py
-	cargo generate-lockfile --manifest-path infrastructure/rust/Cargo.toml
-	cargo check --manifest-path infrastructure/rust/Cargo.toml --workspace --all-targets --locked
-	cargo test --manifest-path infrastructure/rust/Cargo.toml --workspace --locked
-	cargo test --manifest-path infrastructure/rust/Cargo.toml --workspace --locked -- --ignored
-	cargo build --manifest-path infrastructure/rust/Cargo.toml --workspace --release --locked
+	python infrastructure/rust/ci/build_gate.py --postgres
+
+.PHONY: rust-bootstrap-lock rust-verify
+rust-bootstrap-lock:
+	python infrastructure/rust/ci/build_gate.py --bootstrap-lock
+rust-verify:
+	python infrastructure/rust/ci/build_gate.py

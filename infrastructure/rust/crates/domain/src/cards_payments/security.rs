@@ -66,7 +66,7 @@ impl CardLab {
         for (i,e) in self.security.audit.iter().enumerate(){
             if e.seq!=i as u64+1||e.previous!=previous||e.at<at||e.at>self.now{return Err(Fault::Internal);}
             mac(&self.secret,b"r05-audit-v1",&body(e)?)?.verify_slice(&e.tag).map_err(|_|Fault::Internal)?;
-            match e.action.as_str(){"pause"=>paused=true,"resume"=>paused=false,"freeze"=>{frozen.insert(e.subject.clone());},"unfreeze"=>{frozen.remove(&e.subject);},"settlement"|"refund"=>{},_=>return Err(Fault::Internal)}
+            match e.action.as_str(){"pause"=>paused=true,"resume"=>paused=false,"freeze"=>{frozen.insert(e.subject.clone());},"unfreeze"=>{frozen.remove(&e.subject);},"settlement"|"refund"|"bank_instruction"=>{},_=>return Err(Fault::Internal)}
             at=e.at;previous=e.tag;
         }
         if paused!=self.security.paused||frozen!=self.security.frozen{return Err(Fault::Internal);}Ok(())
@@ -77,6 +77,7 @@ impl CardLab {
 #[derive(Serialize,Deserialize)]
 #[serde(remote="CardLab")]
 struct SnapshotState {
+    #[serde(default)] bank_records:BTreeMap<String,bank_ops::BankRecord>,
     extension:Extension, security:Security, bank:Ledger, secret:[u8;32], now:i64,
     cards:BTreeMap<String,Linked>,challenges:BTreeMap<String,ChallengeRow>,
     #[serde(with="pairs")] challenge_keys:BTreeMap<(String,String),String>,ops:BTreeMap<String,OpRow>,

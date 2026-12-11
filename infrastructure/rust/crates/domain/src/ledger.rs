@@ -14,6 +14,13 @@ struct Account { owner: String, kind: Kind, balance: i64 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Journal { source: String, target: String, amount: i64 }
 
+/// Read-only financial projection for the private PostgreSQL runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerProjection {
+    pub balances: BTreeMap<String, i64>,
+    pub entries: Vec<(String, String, i64)>,
+}
+
 /// A journal represents exactly two equal and opposite postings. Only this module
 /// can mutate balances. All validations precede mutation, including overflow.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -33,6 +40,13 @@ impl Ledger {
     }
     pub fn balances(&self) -> BTreeMap<String, i64> {
         self.accounts.iter().map(|(id,a)| (id.clone(),a.balance)).collect()
+    }
+    pub fn projection(&self) -> Result<LedgerProjection, Error> {
+        self.audit()?;
+        Ok(LedgerProjection {
+            balances: self.balances(),
+            entries: self.journals.iter().map(|j| (j.source.clone(), j.target.clone(), j.amount)).collect(),
+        })
     }
     pub fn journal_count(&self) -> usize { self.journals.len() }
     pub(crate) fn post(&mut self, source: &str, target: &str, amount: i64) -> Result<(), Error> {

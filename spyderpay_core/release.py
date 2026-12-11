@@ -1,4 +1,4 @@
 """Source release version (independent from bootstrap package metadata)."""
-VERSION='0.29.0'
+VERSION='0.35.0'
 SCHEMA_VERSION=9
 REAL_MONEY_ENABLED=False

@@ -6,6 +6,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use serde::{Serialize, Deserialize};
 pub mod security;
+pub mod bank_ops;
 use security::Security;
 
 pub mod recurring_business;
@@ -68,6 +69,7 @@ pub struct Refund { pub id: String, pub invoice: String, pub amount: i64, pub sa
 #[derive(Clone)]
 pub struct CardLab {
     extension: Extension,
+    bank_records: BTreeMap<String, bank_ops::BankRecord>,
     security: Security,
     bank: Ledger, secret: [u8;32], now: i64,
     cards: BTreeMap<String,Linked>, challenges: BTreeMap<String,ChallengeRow>,
@@ -93,7 +95,7 @@ impl CardLab {
         let mut bank=Lab::new()?.into_bank();
         bank.open(MERCHANT,MERCHANT,Kind::Merchant)?; bank.open(FEES,"lab-system",Kind::Merchant)?;
         let mut secret=[0;32]; getrandom::getrandom(&mut secret).map_err(|_|Fault::Internal)?;
-        Ok(Self {extension:Extension::default(),security:Security::default(),bank,secret,now,cards:BTreeMap::new(),challenges:BTreeMap::new(),challenge_keys:BTreeMap::new(),ops:BTreeMap::new(),op_keys:BTreeMap::new(),invoices:BTreeMap::new(),invoice_keys:BTreeMap::new(),refunds:BTreeMap::new()})
+        Ok(Self {bank_records:BTreeMap::new(),extension:Extension::default(),security:Security::default(),bank,secret,now,cards:BTreeMap::new(),challenges:BTreeMap::new(),challenge_keys:BTreeMap::new(),ops:BTreeMap::new(),op_keys:BTreeMap::new(),invoices:BTreeMap::new(),invoice_keys:BTreeMap::new(),refunds:BTreeMap::new()})
     }
     /// Only a trusted fixture clock may advance time. No client clock input.
     pub fn advance(&mut self,now:i64)->Result<(),Fault> {
@@ -227,7 +229,7 @@ impl CardLab {
             Target::Invoice(iid)=>{if !live(self.invoice(p,iid)?.state){return Err(Fault::Conflict);}self.check_service_debt(p,iid,o.public.amount)?;}
         }
         let settled=self.ops.values().filter(|x|x.source_account==o.source_account && matches!(x.public.state,State::Paid|State::Settled) && x.finalized.is_some_and(|t|t>self.now-86400));
-        let (mut total,mut channel,mut count)=(0i64,0i64,0usize);
+        let (mut total,mut count)=self.recent_bank_debits(o.source_account);let mut channel=0i64;
         for x in settled {total+=x.public.total;count+=1;if matches!(&x.public.target,Target::Card(_))==matches!(&o.public.target,Target::Card(_)){channel+=x.public.total;}}
         let reason=if channel+o.public.total>DAILY || total+o.public.total>COMBINED || count>=20 {Some(Fault::Limit)}else if self.bank.balance(o.source_account)?<o.public.total {Some(Fault::InsufficientFunds)}else{None};
         if reason.is_none(){
@@ -251,6 +253,11 @@ impl CardLab {
         let r=Refund{id,invoice:iid.into(),amount:n,sandbox:true};let inv=self.invoices.get_mut(iid).ok_or(Fault::Internal)?;
         inv.public.refunded+=n;if inv.public.refunded==inv.public.amount{inv.public.state=State::Refunded;}
         self.bank=next;self.refunds.insert(slot,r.clone());Ok(r)
+    }
+    /// Includes the offset account; only for trusted storage reconciliation.
+    pub fn ledger_projection(&self) -> Result<crate::ledger::LedgerProjection, Fault> {
+        self.balances()?;
+        Ok(self.bank.projection()?)
     }
     pub fn balances(&self)->Result<BTreeMap<String,i64>,Fault>{self.bank.audit()?;let mut b=self.bank.balances();if b.remove("bank-opening")!=Some(-15_000_000) || b.values().map(|v|i128::from(*v)).sum::<i128>()!=15_000_000{return Err(Fault::Internal);}Ok(b)}
 }

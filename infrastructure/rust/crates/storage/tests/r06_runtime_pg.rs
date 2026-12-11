@@ -10,12 +10,30 @@ async fn rejects_wrong_database_role_and_remote_address() {
     }
 }
 #[tokio::test]
+async fn http_fixture_database_cannot_be_used_as_normal_runtime() {
+    let main = "postgres://spyder_rust_runtime@127.0.0.1/spyderpay_rust_runtime";
+    let http = "postgres://spyder_rust_runtime@127.0.0.1/spyderpay_rust_runtime_http";
+    assert!(matches!(RuntimeStore::local(http), Err(RuntimeError::Config)));
+    assert!(matches!(RuntimeStore::local_http_test(main), Err(RuntimeError::Config)));
+    assert!(RuntimeStore::local_http_test(http).is_ok());
+}
+#[tokio::test]
 #[ignore = "requires newly provisioned dedicated R06 PostgreSQL database"]
 async fn durable_payments_worker_conflict_recovery_and_otp() {
     let dsn = std::env::var("SPYDERPAY_RUST_RUNTIME_DSN").expect("dedicated runtime DSN required");
     let store = RuntimeStore::local(&dsn).unwrap();
     let a = store.initialize(&KEY,NOW).await.unwrap();
     assert_eq!(store.initialize(&KEY,NOW).await,Err(RuntimeError::Stale));
+    let opening = store.reconcile(&KEY,a).await.unwrap();
+    assert_eq!(opening.entries.len(),3);
+    assert_eq!(opening.balances.values().map(|v| i128::from(*v)).sum::<i128>(),0);
+    // A domain failure must not publish the updated head or any financial rows.
+    let rejected = store.mutate_lab(&KEY,a,|l| {
+        l.advance(NOW+1)?;
+        Err::<(),Fault>(Fault::Invalid)
+    }).await;
+    assert_eq!(rejected,Err(RuntimeError::Domain(Fault::Invalid)));
+    assert_eq!(store.reconcile(&KEY,a).await.unwrap(),opening);
     let alice = scope("virtual-alice"); let shop = scope("virtual-merchant");
     let (b,ch) = store.mutate_lab(&KEY,a,|l| l.begin_link(&alice,"link-r06-test-001","virtual-card-alice")).await.unwrap();
     // Wrong OTP is an expected business result: commit the consumed attempt, not an outer error.
@@ -55,5 +73,36 @@ async fn durable_payments_worker_conflict_recovery_and_otp() {
     assert_eq!(lab.mandate_history(&alice,&mandate.id).unwrap().len(),1);
     let (f,results) = reopened.tick(&KEY,e,NOW+120,|_|true).await.unwrap();
     assert!(results.is_empty());
+    assert_eq!(f,e); // idle worker must not consume a snapshot generation
     assert_eq!(reopened.load(&KEY,f).await.unwrap().balances().unwrap(),lab.balances().unwrap());
+    let projection = reopened.reconcile(&KEY,f).await.unwrap();
+    assert_eq!(projection.entries.len(),6); // opening + payment + refund + autopay
+    assert_eq!(projection.balances["virtual-alice"],3_280_000);
+    assert_eq!(projection.balances["virtual-merchant"],220_000);
+    assert_eq!(projection.balances.values().map(|v| i128::from(*v)).sum::<i128>(),0);
+    let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let (count,total): (i64,i64) = sqlx::query_as("SELECT count(*), COALESCE(sum(delta),0)::bigint FROM rust_runtime.postings")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!((count,total),(12,0));
+    // Application role is append-only. Constraints reject malformed postings.
+    assert!(sqlx::query("UPDATE rust_runtime.journals SET amount=1 WHERE seq=1").execute(&pool).await.is_err());
+    assert!(sqlx::query("DELETE FROM rust_runtime.journals WHERE seq=1").execute(&pool).await.is_err());
+    assert!(sqlx::query("INSERT INTO rust_runtime.journals VALUES(7,'virtual-alice','virtual-alice',1)").execute(&pool).await.is_err());
+    assert!(sqlx::query("INSERT INTO rust_runtime.journals VALUES(7,'virtual-alice','virtual-bob',0)").execute(&pool).await.is_err());
+    // Operator-only bank movement uses the existing journal and survives reload.
+    use spyderpay_domain::banking::{Instruction, Direction, Outcome};
+    let instruction=Instruction{tenant:"tenant-rust-lab".into(),provider:"sandbox-virtual".into(),reference:"sp-00000000-0000-4000-8000-000000000001".into(),direction:Direction::Deposit,amount:50_000,beneficiary:"virtual-alice".into()};
+    let (g,record)=reopened.mutate_lab(&KEY,f,|l| l.bank_instruction(&instruction)).await.unwrap();
+    assert_eq!(record.outcome,Outcome::Settled);
+    let (f,duplicate)=reopened.mutate_lab(&KEY,g,|l| l.bank_instruction(&instruction)).await.unwrap();
+    assert_eq!(duplicate,record);
+    let restored=reopened.load(&KEY,f).await.unwrap();
+    assert_eq!(restored.bank_status(&instruction.reference),Some(record));
+    let p=reopened.reconcile(&KEY,f).await.unwrap();
+    assert_eq!(p.entries.len(),7);assert_eq!(p.balances["virtual-alice"],3_230_000);
+    // Even balanced but unauthorized extra journal rows fail reconciliation.
+    sqlx::query("INSERT INTO rust_runtime.journals VALUES(8,'virtual-alice','virtual-bob',1)").execute(&pool).await.unwrap();
+    assert!(matches!(reopened.load(&KEY,f).await,Err(RuntimeError::Corrupt)));
+    assert!(matches!(reopened.tick(&KEY,f,NOW+121,|_|true).await,Err(RuntimeError::Corrupt)));
+    pool.close().await;
 }

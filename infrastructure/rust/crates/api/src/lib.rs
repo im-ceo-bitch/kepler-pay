@@ -1,6 +1,9 @@
 //! Shadow API: health only. Never use this router for customer traffic.
 #![forbid(unsafe_code)]
 
+pub mod lab_api;
+mod lab_security;
+
 use axum::{
     body::to_bytes,
     extract::{Request, State},

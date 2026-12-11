@@ -3,27 +3,35 @@
 use spyderpay_domain::cards_payments::{CardLab, Fault, recurring_business::RunResult, security::{Anchor, MAX_SNAPSHOT_BYTES}};
 use sqlx::{postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}, PgPool, Postgres, Transaction};
 use std::{str::FromStr, time::Duration};
+use crate::projection;
 
 const MAX_GENERATION: u64 = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeError { Config, Storage, Corrupt, Stale, Capacity, Domain(Fault) }
+pub enum RuntimeError { Config, Storage, CommitUnknown, Corrupt, Stale, Capacity, Domain(Fault) }
 impl From<sqlx::Error> for RuntimeError { fn from(_: sqlx::Error) -> Self { Self::Storage } }
 impl From<Fault> for RuntimeError { fn from(value: Fault) -> Self { Self::Domain(value) } }
 
 #[derive(Clone)]
-pub struct RuntimeStore { pool: PgPool }
+pub struct RuntimeStore { pool: PgPool, database: &'static str }
 impl RuntimeStore {
     pub fn local(dsn: &str) -> Result<Self, RuntimeError> {
+        Self::for_database(dsn, "spyderpay_rust_runtime")
+    }
+    /// Dedicated disposable HTTP integration-test database; never the main runtime.
+    pub fn local_http_test(dsn: &str) -> Result<Self, RuntimeError> {
+        Self::for_database(dsn, "spyderpay_rust_runtime_http")
+    }
+    fn for_database(dsn: &str, database: &'static str) -> Result<Self, RuntimeError> {
         if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")) || dsn.contains('?') || dsn.contains('#') {
             return Err(RuntimeError::Config);
         }
         let opts = PgConnectOptions::from_str(dsn).map_err(|_| RuntimeError::Config)?;
         if !matches!(opts.get_host(), "127.0.0.1" | "::1") || opts.get_socket().is_some() || opts.get_options().is_some()
-            || opts.get_database() != Some("spyderpay_rust_runtime") || opts.get_username() != "spyder_rust_runtime" {
+            || opts.get_database() != Some(database) || opts.get_username() != "spyder_rust_runtime" {
             return Err(RuntimeError::Config);
         }
         Ok(Self { pool: PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(3))
-            .connect_lazy_with(opts.ssl_mode(PgSslMode::Disable)) })
+            .connect_lazy_with(opts.ssl_mode(PgSslMode::Disable)), database })
     }
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, RuntimeError> {
         let mut tx = self.pool.begin().await?;
@@ -32,14 +40,14 @@ impl RuntimeStore {
         sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
         let (db, role, standby): (String, String, bool) = sqlx::query_as("SELECT current_database()::text,current_user::text,pg_catalog.pg_is_in_recovery()")
             .fetch_one(&mut *tx).await?;
-        if db != "spyderpay_rust_runtime" || role != "spyder_rust_runtime" || standby { return Err(RuntimeError::Config); }
+        if db != self.database || role != "spyder_rust_runtime" || standby { return Err(RuntimeError::Config); }
         Ok(tx)
     }
     async fn head(tx: &mut Transaction<'_, Postgres>) -> Result<Option<Anchor>, RuntimeError> {
         let (version, generation, digest): (i32, Option<i64>, Option<Vec<u8>>) = sqlx::query_as(
             "SELECT version,generation,digest FROM rust_runtime.head WHERE id=1 FOR UPDATE")
             .fetch_optional(&mut **tx).await?.ok_or(RuntimeError::Config)?;
-        if version != 1 { return Err(RuntimeError::Config); }
+        if version != 2 { return Err(RuntimeError::Config); }
         match (generation, digest) {
             (None, None) => Ok(None),
             (Some(n), Some(d)) if n > 0 && n as u64 <= MAX_GENERATION => Ok(Some(Anchor {
@@ -52,11 +60,14 @@ impl RuntimeStore {
         let bytes: Vec<u8> = sqlx::query_scalar("SELECT payload FROM rust_runtime.snapshots WHERE generation=$1 AND digest=$2")
             .bind(expected.generation as i64).bind(&expected.digest[..]).fetch_optional(&mut **tx).await?.ok_or(RuntimeError::Corrupt)?;
         if bytes.len() > MAX_SNAPSHOT_BYTES { return Err(RuntimeError::Corrupt); }
-        CardLab::restore(&bytes, key, expected).map_err(|_| RuntimeError::Corrupt)
+        let lab = CardLab::restore(&bytes, key, expected).map_err(|_| RuntimeError::Corrupt)?;
+        projection::verify(tx, &lab.ledger_projection()?).await?;
+        Ok(lab)
     }
     async fn append(tx: &mut Transaction<'_, Postgres>, lab: &CardLab, key: &[u8;32], previous: Option<Anchor>) -> Result<Anchor, RuntimeError> {
         if previous.is_some_and(|a| a.generation >= MAX_GENERATION) { return Err(RuntimeError::Capacity); }
         let (bytes, anchor) = lab.checkpoint(key, previous)?;
+        projection::append(tx, &lab.ledger_projection()?, previous.is_none()).await?;
         sqlx::query("INSERT INTO rust_runtime.snapshots(generation,digest,payload) VALUES($1,$2,$3)")
             .bind(anchor.generation as i64).bind(&anchor.digest[..]).bind(bytes).execute(&mut **tx).await?;
         let n = sqlx::query("UPDATE rust_runtime.head SET generation=$1,digest=$2 WHERE id=1")
@@ -70,7 +81,7 @@ impl RuntimeStore {
         if Self::head(&mut tx).await?.is_some() { return Err(RuntimeError::Stale); }
         let lab = CardLab::new(now)?;
         let anchor = Self::append(&mut tx, &lab, key, None).await?;
-        tx.commit().await?;
+        tx.commit().await.map_err(|_| RuntimeError::CommitUnknown)?;
         Ok(anchor)
     }
     /// The supplied anchor must be independently obtained, not selected from the database.
@@ -81,6 +92,12 @@ impl RuntimeStore {
         tx.rollback().await?;
         Ok(lab)
     }
+    /// Reconcile the immutable SQL journal against the independently anchored
+    /// domain state. Does not expose the ledger to any customer HTTP handler.
+    pub async fn reconcile(&self, key: &[u8;32], expected: Anchor) -> Result<spyderpay_domain::ledger::LedgerProjection, RuntimeError> {
+        let lab = self.load(key, expected).await?;
+        Ok(lab.ledger_projection()?)
+    }
     /// Trusted fixture operation only; state always loaded inside the locked transaction.
     /// The caller must handle expected domain errors inside the callback (e.g. failed OTP)
     /// if their state changes should persist. No public HTTP handler may invoke this API.
@@ -90,7 +107,7 @@ impl RuntimeStore {
         let mut lab = Self::read(&mut tx, key, expected).await?;
         let result = operation(&mut lab)?;
         let anchor = Self::append(&mut tx, &lab, key, Some(expected)).await?;
-        tx.commit().await?;
+        tx.commit().await.map_err(|_| RuntimeError::CommitUnknown)?;
         Ok((anchor,result))
     }
     /// Run one batch with a trusted fixture membership lookup and supplied clock.
@@ -102,8 +119,10 @@ impl RuntimeStore {
         if Self::head(&mut tx).await? != Some(expected) { return Err(RuntimeError::Stale); }
         let mut lab = Self::read(&mut tx, key, expected).await?;
         let results = lab.worker_tick(now, membership)?;
+        // Idle polls must not consume the bounded snapshot generation budget.
+        if results.is_empty() { tx.rollback().await?; return Ok((expected,results)); }
         let anchor = Self::append(&mut tx, &lab, key, Some(expected)).await?;
-        tx.commit().await?;
+        tx.commit().await.map_err(|_| RuntimeError::CommitUnknown)?;
         Ok((anchor, results))
     }
 }

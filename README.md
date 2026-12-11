@@ -1,4 +1,4 @@
-# SpyderPay Core 0.29.0 — pre-license / Rust Migration R06 candidate
+# SpyderPay Core 0.35.0 — T06 migration acceptance candidate
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v024.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v035.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -164,3 +164,28 @@ HMAC-журнал решений, ограниченный worker tick, подп
 ## Rust Migration R06 (0.29.0) — acceptance candidate, NOT cutover
 
 R06 adds a dedicated PostgreSQL checkpoint store for the private CardLab and a transactional worker tick with expected-anchor concurrency control. The HTTP server remains diagnostics-only; `/health/migration` explicitly reports that cutover is prohibited. The Python runtime remains unchanged and authoritative. See [R06 release and acceptance](docs/RELEASE_V29_RU.md). The ZIP workflow cannot install `.github` changes; review and separately install the example Rust workflow to obtain actual build results.
+
+## T01 — reproducible Rust build gate (0.30.0)
+
+See [T01 acceptance instructions](docs/RELEASE_V30_RU.md). Rust is pinned to 1.93.1; a tested Cargo.lock must be committed before locked acceptance. The protected ZIP installer cannot install the separate GitHub Actions workflow. Python remains the only active payment runtime. Real money and Rust cutover remain disabled.
+
+## T02 — normalized Rust financial journal (0.31.0)
+
+See [T02 release](docs/RELEASE_V31_RU.md). The isolated Rust runtime now requires schema version 2. Signed state, append-only journal and head commit atomically. Rust CI must pass before use; no live migration or cutover is authorized.
+
+## T03 — local Rust API (0.32.0)
+See `docs/RELEASE_V32_RU.md`. Default shadow API and Python runtime remain unchanged. The optional Rust lab executable is loopback-only and does not implement production authentication or full Swift SDK v3 compatibility.
+
+## T04 — Rust Security (0.33.0)
+
+See `docs/RELEASE_V33_RU.md`. Lab sessions now require an explicit expiration, role checks, bounded request admission and operator-only offline controls. No OIDC, external KYC or production activation. Existing Python API and Swift SDK are unchanged.
+
+## T05 — Rust Banking (0.34.0)
+
+See `docs/RELEASE_V34_RU.md`. Operator-only synthetic bank instructions, status and reconciliation now share the CardLab ledger. Optional in-process autopay worker uses the same transaction/anchor lock as HTTP commands. No external payment adapter or live cutover. Rust acceptance remains mandatory.
+
+## T06 — migration acceptance candidate (0.35.0)
+- `docs/RELEASE_V35_RU.md`: acceptance boundary and remaining migration work.
+- `python -m tools.rust_migration_status`: static route inventory and server language share; no promotion authority.
+- Updated Rust CI requires four PostgreSQL scenarios, including the isolated HTTP test. Replace the installed `.github/workflows/spyderpay-rust.yml` manually with `infrastructure/rust/ci/rust-foundation.yml.example`.
+- Rust build, full v3 parity and migration of live/reference data remain unverified. Python remains the serving runtime; real-money and Rust cutover are disabled.

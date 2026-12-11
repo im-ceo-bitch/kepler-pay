@@ -3,6 +3,7 @@
 pub mod lab;
 pub mod checkpoint;
 pub mod runtime;
+mod projection;
 
 use spyderpay_domain::SCHEMA_VERSION;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
