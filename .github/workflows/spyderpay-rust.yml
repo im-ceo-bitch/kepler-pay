@@ -1,0 +1,1246 @@
+# Install as .github/workflows/spyderpay-rust.yml after applying v043.
+# Read-only diagnostics; never deploys, pushes or executes real-money operations.
+name: SpyderPay Full Repository Diagnostics
+'on':
+  workflow_dispatch:
+    inputs:
+      bootstrap_lock:
+        description: Allow a candidate run if Cargo.lock is absent (never release approval)
+        type: boolean
+        default: true
+      strict_acceptance:
+        description: Also execute original ordered strict acceptance gate
+        type: boolean
+        default: false
+  push: {}
+  pull_request: {}
+permissions:
+  contents: read
+env:
+  SPYDERPAY_ENV: test
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: '1'
+  PYTHONUNBUFFERED: '1'
+jobs:
+  lock:
+    name: Rust toolchain and shared Cargo.lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      candidate: ${{ steps.resolve.outputs.candidate }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal
+        rustc --version
+        cargo --version
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/toolchain.log"
+      working-directory: infrastructure/rust
+    - name: Preserve existing lock or generate diagnostic candidate
+      id: resolve
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        if [ -f Cargo.lock ]; then
+          echo 'candidate=false' >> "$GITHUB_OUTPUT"
+          echo 'Using committed Cargo.lock without regeneration'
+        else
+          echo 'candidate=true' >> "$GITHUB_OUTPUT"
+          echo '::warning::Cargo.lock absent; generating a temporary diagnostic candidate. Commit it after successful tests and rerun locked CI.'
+          cargo generate-lockfile
+        fi
+        sha256sum Cargo.lock
+        cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/diagnostics/cargo-metadata.json"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/resolve.log"
+      working-directory: infrastructure/rust
+    - name: Upload exact shared lockfile
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: rust-lock-${{ github.run_attempt }}
+        path: infrastructure/rust/Cargo.lock
+        if-no-files-found: error
+        retention-days: 7
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: lock
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-lock
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  rust_crates:
+    name: Rust / ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    needs:
+    - lock
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        package:
+        - spyderpay-domain
+        - spyderpay-storage
+        - spyderpay-api
+    env:
+      PACKAGE: ${{ matrix.package }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal
+        rustc --version
+        cargo --version
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/toolchain.log"
+      working-directory: infrastructure/rust
+    - name: Download identical candidate lockfile
+      id: lockfile
+      if: ${{ !cancelled() && needs.lock.result == 'success' && steps.toolchain.outcome == 'success' }}
+      uses: actions/download-artifact@v4
+      with:
+        name: rust-lock-${{ github.run_attempt }}
+        path: infrastructure/rust
+    - name: Cargo check all targets (keep going)
+      id: check
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        cargo check --locked -p "$PACKAGE" --all-targets --keep-going
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/check.log"
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.lockfile.outcome == 'success' }}
+      working-directory: infrastructure/rust
+    - name: Cargo test all targets (no fail fast)
+      id: test
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        cargo test --locked -p "$PACKAGE" --no-fail-fast
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/test.log"
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.lockfile.outcome == 'success' }}
+      working-directory: infrastructure/rust
+    - name: Clippy diagnostics
+      id: clippy
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup component add clippy --toolchain "$channel"
+        cargo clippy --locked -p "$PACKAGE" --all-targets --keep-going
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/clippy.log"
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.lockfile.outcome == 'success' }}
+      working-directory: infrastructure/rust
+    - name: Require Rust prerequisites
+      id: prerequisites
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        test "$LOCK_OK" = success && test "$TOOLCHAIN_OK" = success
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/prerequisites.log"
+      if: ${{ !cancelled() }}
+      env:
+        LOCK_OK: ${{ steps.lockfile.outcome }}
+        TOOLCHAIN_OK: ${{ steps.toolchain.outcome }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: rust-${{ matrix.package }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-rust-${{ matrix.package }}
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  rust_release:
+    name: Rust / Release build and smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    needs:
+    - lock
+    if: ${{ !cancelled() }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal
+        rustc --version
+        cargo --version
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/toolchain.log"
+      working-directory: infrastructure/rust
+    - name: Download identical candidate lockfile
+      id: lockfile
+      if: ${{ !cancelled() && needs.lock.result == 'success' && steps.toolchain.outcome == 'success' }}
+      uses: actions/download-artifact@v4
+      with:
+        name: rust-lock-${{ github.run_attempt }}
+        path: infrastructure/rust
+    - name: Release build (keep going)
+      id: release
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        cargo build --locked --workspace --release --keep-going
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/release.log"
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.lockfile.outcome == 'success' }}
+      working-directory: infrastructure/rust
+    - name: Release binary smoke test
+      id: smoke
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python infrastructure/rust/ci/smoke.py
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/smoke.log"
+      if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+    - name: Require Rust prerequisites
+      id: prerequisites
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        test "$LOCK_OK" = success && test "$TOOLCHAIN_OK" = success
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/prerequisites.log"
+      if: ${{ !cancelled() }}
+      env:
+        LOCK_OK: ${{ steps.lockfile.outcome }}
+        TOOLCHAIN_OK: ${{ steps.toolchain.outcome }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: rust-release
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-rust-release
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  rust_format:
+    name: Rust / Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Rustfmt all workspace sources
+      id: format
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal --component rustfmt
+        cargo fmt --all -- --check
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/format.log"
+      working-directory: infrastructure/rust
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: rust-format
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-rust-format
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  python_unit:
+    name: Python / All regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install Python dependencies
+      id: install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install -e '.[dev]'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/install.log"
+    - name: Run all Python tests without fail fast
+      id: tests
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pytest -ra --maxfail=0 --continue-on-collection-errors tests --ignore=tests/postgres --junitxml="$RUNNER_TEMP/diagnostics/python-unit.xml"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/tests.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: python-unit
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-python-unit
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  python_pg:
+    name: Python / PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: spyder_test
+          POSTGRES_PASSWORD: ci-only-admin-password
+          POSTGRES_DB: spyderpay_test
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -U spyder_test -d spyderpay_test" --health-interval 5s --health-timeout 3s --health-retries
+          15
+    env:
+      SPYDERPAY_TEST_PG_DSN: postgresql://spyder_test:ci-only-admin-password@127.0.0.1:5432/spyderpay_test
+      SPYDERPAY_PG_DSN: postgresql://spyder_test:ci-only-admin-password@127.0.0.1:5432/spyderpay_test
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install Python dependencies
+      id: install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install -e '.[dev]'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/install.log"
+    - name: All PostgreSQL tests
+      id: tests
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pytest -ra --maxfail=0 --continue-on-collection-errors tests/postgres --junitxml="$RUNNER_TEMP/diagnostics/python-pg.xml"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/tests.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+    - name: Reject empty or skipped PostgreSQL tests
+      id: coverage
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PYCODE'
+        import os, xml.etree.ElementTree as E
+        root=E.parse(os.path.join(os.environ['RUNNER_TEMP'],'diagnostics','python-pg.xml')).getroot()
+        suites=root.findall('testsuite') if root.tag=='testsuites' else [root]
+        assert sum(int(s.get('tests',0)) for s in suites)>=48, 'Missing PostgreSQL tests'
+        assert all(int(s.get('skipped',0))==0 for s in suites), 'Skipped PostgreSQL tests'
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/coverage.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: python-pg
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-python-pg
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  security:
+    name: Python / Security and dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install Python dependencies
+      id: install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install -e '.[dev]'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/install.log"
+    - name: Protected security contract
+      id: contract
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m unittest discover -s scripts/security_gate -v
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/contract.log"
+      if: ${{ !cancelled() }}
+    - name: Bandit full security scan
+      id: bandit
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m bandit -r spyderpay_core -f json -o "$RUNNER_TEMP/diagnostics/bandit.json"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/bandit.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+    - name: Install dependency scanner
+      id: audit_install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install 'pip-audit>=2.7,<3'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/audit_install.log"
+      if: ${{ !cancelled() }}
+    - name: Audit Python dependencies
+      id: audit
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip_audit --local --format json --output "$RUNNER_TEMP/diagnostics/pip-audit.json"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/audit.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.audit_install.outcome == 'success' }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: security
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-security
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  static:
+    name: Repository / Syntax and release inventory
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Compile every Python source
+      id: python
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m compileall -q spyderpay_core tools tests scripts infrastructure/rust/ci
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/python.log"
+    - name: Validate all TOML files
+      id: toml
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PYCODE'
+        from pathlib import Path
+        import tomllib
+        errors=[]
+        for p in sorted(Path('.').rglob('*.toml')):
+            try: tomllib.loads(p.read_text())
+            except Exception as e: errors.append(f'{p}: {e}')
+            else: print(f'OK {p}')
+        print('\n'.join(errors))
+        raise SystemExit(bool(errors))
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/toml.log"
+      if: ${{ !cancelled() }}
+    - name: Install YAML parser
+      id: yaml_install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install 'PyYAML>=6,<7'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/yaml_install.log"
+      if: ${{ !cancelled() }}
+    - name: Validate all YAML syntax
+      id: yaml
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PYCODE'
+        from pathlib import Path
+        import yaml
+        errors=[]
+        for p in sorted(set(Path('.').rglob('*.yaml')) | set(Path('.').rglob('*.yml'))):
+            try: list(yaml.safe_load_all(p.read_text()))
+            except Exception as e: errors.append(f'{p}: {e}')
+            else: print(f'OK {p}')
+        print('\n'.join(errors))
+        raise SystemExit(bool(errors))
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/yaml.log"
+      if: ${{ !cancelled() && steps.yaml_install.outcome == 'success' }}
+    - name: Record release blockers (not approval)
+      id: inventory
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m tools.native_release_status > "$RUNNER_TEMP/diagnostics/native-release-status.json"
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/inventory.log"
+      if: ${{ !cancelled() }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: static
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-static
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  javascript:
+    name: JavaScript / Merchant and Partner SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - name: Run all JS SDK tests
+      id: tests
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        node --version
+        node --test integrations/merchant-sdk/*.test.mjs
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/tests.log"
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: javascript
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-javascript
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  swift:
+    name: Swift / Wallet SDK
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - name: Build and test native Swift SDK
+      id: tests
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        swift --version
+        swift test --package-path integrations/wallet-ios
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/tests.log"
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: swift
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-swift
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  rust_pg:
+    name: Rust PostgreSQL / ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    needs:
+    - lock
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+        - package: spyderpay-api
+          target: native_runtime_pg
+          test: native_runtime_http_and_shared_ledger
+          dsn: SPYDERPAY_RUST_NATIVE_RUNTIME_DSN
+          fixture: native_runtime
+        - package: spyderpay-api
+          target: http_contract
+          test: live_postgres_v9_probe_is_ready_but_payments_remain_disabled
+          dsn: SPYDERPAY_RUST_PG_DSN
+          fixture: ''
+        - package: spyderpay-storage
+          target: r02_pg
+          test: atomic_replay_duplicate_recovery_and_concurrency
+          dsn: SPYDERPAY_RUST_LAB_DSN
+          fixture: ''
+        - package: spyderpay-storage
+          target: r06_runtime_pg
+          test: durable_payments_worker_conflict_recovery_and_otp
+          dsn: SPYDERPAY_RUST_RUNTIME_DSN
+          fixture: ''
+        - package: spyderpay-api
+          target: lab_http_pg
+          test: local_http_boundary_and_persistence
+          dsn: SPYDERPAY_RUST_HTTP_DSN
+          fixture: ''
+        - package: spyderpay-storage
+          target: native_ledger_pg
+          test: python_rust_shared_schema_transfer_parity
+          dsn: SPYDERPAY_RUST_NATIVE_LEDGER_DSN
+          fixture: native_ledger
+        - package: spyderpay-storage
+          target: native_bank_pg
+          test: native_card_p2p_recovery_and_ledger
+          dsn: SPYDERPAY_RUST_NATIVE_BANK_DSN
+          fixture: native_bank
+        - package: spyderpay-storage
+          target: native_payment_pg
+          test: native_payment_refund_and_autopay
+          dsn: SPYDERPAY_RUST_NATIVE_PAYMENT_DSN
+          fixture: native_payment
+        - package: spyderpay-storage
+          target: native_business_pg
+          test: native_services_business_and_partner_events
+          dsn: SPYDERPAY_RUST_NATIVE_BUSINESS_DSN
+          fixture: native_business
+        - package: spyderpay-storage
+          target: native_security_pg
+          test: native_security_session_compliance_and_velocity
+          dsn: SPYDERPAY_RUST_NATIVE_SECURITY_DSN
+          fixture: native_security
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: spyder_test
+          POSTGRES_PASSWORD: ci-only-admin-password
+          POSTGRES_DB: spyderpay_test
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -U spyder_test -d spyderpay_test" --health-interval 5s --health-timeout 3s --health-retries
+          15
+    env:
+      SPYDERPAY_ENV: test
+      SPYDERPAY_PG_DSN: postgresql://spyder_test:ci-only-admin-password@127.0.0.1:5432/spyderpay_test
+      SPYDERPAY_RUST_PG_DSN: postgresql://spyder_rust_probe:ci-only-probe-password@127.0.0.1:5432/spyderpay_test
+      SPYDERPAY_RUST_LAB_DSN: postgresql://spyder_rust_lab:ci-only-lab-password@127.0.0.1:5432/spyderpay_rust_lab
+      SPYDERPAY_RUST_HTTP_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime_http
+      SPYDERPAY_RUST_NATIVE_LEDGER_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_ledger
+      SPYDERPAY_RUST_NATIVE_BANK_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_bank
+      SPYDERPAY_RUST_NATIVE_PAYMENT_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_payment
+      SPYDERPAY_RUST_NATIVE_RUNTIME_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_runtime
+      SPYDERPAY_RUST_NATIVE_SECURITY_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_security
+      SPYDERPAY_RUST_NATIVE_BUSINESS_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_business
+      SPYDERPAY_RUST_RUNTIME_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime
+      PACKAGE: ${{ matrix.package }}
+      TARGET: ${{ matrix.target }}
+      TEST_NAME: ${{ matrix.test }}
+      DSN_NAME: ${{ matrix.dsn }}
+      FIXTURE: ${{ matrix.fixture }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Install pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal
+        rustc --version
+        cargo --version
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/toolchain.log"
+      working-directory: infrastructure/rust
+    - name: Download identical candidate lockfile
+      id: lockfile
+      if: ${{ !cancelled() && needs.lock.result == 'success' && steps.toolchain.outcome == 'success' }}
+      uses: actions/download-artifact@v4
+      with:
+        name: rust-lock-${{ github.run_attempt }}
+        path: infrastructure/rust
+    - name: Install Python fixture dependencies
+      id: install
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m pip install -e '.[dev]'
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/install.log"
+      if: ${{ !cancelled() }}
+    - name: Prepare probe database
+      id: probe_seed
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python -m tools.migrate_postgres
+        python - <<'PY'
+        import os, pathlib, psycopg
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/probe_role.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_probe PASSWORD 'ci-only-probe-password'")
+        PY
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/probe_seed.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.target == 'http_contract' }}
+    - name: Prepare R02 lab database
+      id: lab_seed
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PY'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_lab")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_lab')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/ledger_lab.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_lab PASSWORD 'ci-only-lab-password'")
+        PY
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/lab_seed.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.target == 'r02_pg' }}
+    - name: Prepare R06 runtime database
+      id: runtime_seed
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PYCODE'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_runtime")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_runtime')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/runtime_lab.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_runtime PASSWORD 'ci-only-runtime-password'")
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/runtime_seed.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.target == 'r06_runtime_pg' }}
+    - name: Prepare isolated HTTP database
+      id: http_seed
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python - <<'PYCODE'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_runtime_http")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_runtime_http')
+        sql=pathlib.Path('infrastructure/rust/ci/runtime_lab.sql').read_text()
+        role='CREATE ROLE spyder_rust_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;'
+        assert sql.count(role)==1
+        sql=sql.replace('spyderpay_rust_runtime', 'spyderpay_rust_runtime_http')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+            conn.execute("ALTER ROLE spyder_rust_runtime PASSWORD 'ci-only-runtime-password'")
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/http_seed.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.target == 'lab_http_pg' }}
+    - name: Prepare native module database
+      id: native_seed
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        if [ "$FIXTURE" != native_ledger ]; then
+          python - <<'PYCODE'
+        import os, psycopg
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE ROLE spyder_rust_native_ledger LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD 'ci-only-native-password'")
+        PYCODE
+        fi
+        python "infrastructure/rust/ci/${FIXTURE}_fixture.py" seed
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/native_seed.log"
+      if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.fixture != '' }}
+    - name: Run exact required PostgreSQL scenario
+      id: pg_test
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        test -n "${!DSN_NAME:-}"
+        cargo test --locked -p "$PACKAGE" --test "$TARGET" -- --ignored --exact "$TEST_NAME" 2>&1 | tee "$RUNNER_TEMP/diagnostics/pg-test-output.log"
+        python - <<'PYCODE'
+        import os, pathlib, re
+        output=pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','pg-test-output.log').read_text()
+        name=os.environ['TEST_NAME']
+        assert re.search(r'^test '+re.escape(name)+r' \.\.\. ok\s*$',output,re.M), 'Exact test did not report success'
+        assert re.search(r'test result: ok\. 1 passed; 0 failed; 0 ignored',output), 'Expected exactly one executed passing test'
+        PYCODE
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/pg_test.log"
+      if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && steps.lockfile.outcome == 'success' && (steps.probe_seed.outcome
+        == 'success' || steps.lab_seed.outcome == 'success' || steps.runtime_seed.outcome == 'success' || steps.http_seed.outcome
+        == 'success' || steps.native_seed.outcome == 'success') }}
+      working-directory: infrastructure/rust
+    - name: Independent Python financial verification
+      id: verify
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        python "infrastructure/rust/ci/${FIXTURE}_fixture.py" verify
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/verify.log"
+      if: ${{ !cancelled() && matrix.fixture != '' && steps.native_seed.outcome == 'success' && steps.pg_test.outcome != 'skipped'
+        }}
+    - name: Reject missing or blocked required scenario
+      id: required
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        {
+        test "$PG_OUTCOME" = success
+        } 2>&1 | tee "$RUNNER_TEMP/diagnostics/required.log"
+      if: ${{ !cancelled() }}
+      env:
+        PG_OUTCOME: ${{ steps.pg_test.outcome }}
+    - name: Record all step outcomes
+      if: ${{ always() }}
+      shell: bash
+      env:
+        STEP_RESULTS: ${{ toJSON(steps) }}
+        REPORT_ID: pg-${{ matrix.target }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        steps=json.loads(os.environ['STEP_RESULTS'])
+        result={"job":os.environ['REPORT_ID'],"steps":{k:{"outcome":v.get("outcome"),"conclusion":v.get("conclusion")} for k,v in steps.items()}}
+        pathlib.Path(os.environ['RUNNER_TEMP'],'diagnostics','result.json').write_text(json.dumps(result,indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+            f.write('### '+result['job']+'\n\n| Check | Outcome |\n|---|---|\n')
+            for k,v in result['steps'].items(): f.write(f"| {k} | {v['outcome']} |\n")
+        PYCODE
+    - name: Upload full diagnostic logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: diag-${{ github.run_attempt }}-pg-${{ matrix.target }}
+        path: ${{ runner.temp }}/diagnostics/
+        if-no-files-found: error
+        retention-days: 7
+  strict_acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: spyder_test
+          POSTGRES_PASSWORD: ci-only-admin-password
+          POSTGRES_DB: spyderpay_test
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -U spyder_test -d spyderpay_test" --health-interval 5s --health-timeout 3s --health-retries
+          15
+    env:
+      SPYDERPAY_ENV: test
+      SPYDERPAY_PG_DSN: postgresql://spyder_test:ci-only-admin-password@127.0.0.1:5432/spyderpay_test
+      SPYDERPAY_RUST_PG_DSN: postgresql://spyder_rust_probe:ci-only-probe-password@127.0.0.1:5432/spyderpay_test
+      SPYDERPAY_RUST_LAB_DSN: postgresql://spyder_rust_lab:ci-only-lab-password@127.0.0.1:5432/spyderpay_rust_lab
+      SPYDERPAY_RUST_HTTP_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime_http
+      SPYDERPAY_RUST_NATIVE_LEDGER_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_ledger
+      SPYDERPAY_RUST_NATIVE_BANK_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_bank
+      SPYDERPAY_RUST_NATIVE_PAYMENT_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_payment
+      SPYDERPAY_RUST_NATIVE_RUNTIME_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_runtime
+      SPYDERPAY_RUST_NATIVE_SECURITY_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_security
+      SPYDERPAY_RUST_NATIVE_BUSINESS_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_business
+      SPYDERPAY_RUST_RUNTIME_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+      with:
+        python-version: '3.13'
+    - name: Prepare disposable PostgreSQL
+      run: |
+        python -m pip install -e .
+        python -m tools.migrate_postgres
+        python - <<'PY'
+        import os, pathlib, psycopg
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/probe_role.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_probe PASSWORD 'ci-only-probe-password'")
+        PY
+    - name: Prepare isolated R02 lab
+      run: |
+        python - <<'PY'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_lab")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_lab')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/ledger_lab.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_lab PASSWORD 'ci-only-lab-password'")
+        PY
+    - name: Prepare isolated R06 runtime
+      run: |
+        python - <<'PYCODE'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_runtime")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_runtime')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(pathlib.Path('infrastructure/rust/ci/runtime_lab.sql').read_text())
+            conn.execute("ALTER ROLE spyder_rust_runtime PASSWORD 'ci-only-runtime-password'")
+        PYCODE
+    - name: Prepare separate HTTP integration database
+      run: |
+        python - <<'PYCODE'
+        import os, pathlib, psycopg
+        from psycopg.conninfo import make_conninfo
+        with psycopg.connect(os.environ['SPYDERPAY_PG_DSN'], autocommit=True) as conn:
+            conn.execute("CREATE DATABASE spyderpay_rust_runtime_http")
+        dsn=make_conninfo(os.environ['SPYDERPAY_PG_DSN'], dbname='spyderpay_rust_runtime_http')
+        sql=pathlib.Path('infrastructure/rust/ci/runtime_lab.sql').read_text()
+        role='CREATE ROLE spyder_rust_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;'
+        assert sql.count(role)==1
+        sql=sql.replace(role, '').replace('spyderpay_rust_runtime', 'spyderpay_rust_runtime_http')
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+        PYCODE
+    - name: Seed existing v9 schema for native ledger parity
+      run: python infrastructure/rust/ci/native_ledger_fixture.py seed
+    - name: Seed native card bank fixtures
+      run: python infrastructure/rust/ci/native_bank_fixture.py seed
+    - name: Seed isolated payment and autopay fixtures
+      run: python infrastructure/rust/ci/native_payment_fixture.py seed
+    - name: Seed isolated services and business fixtures
+      run: python infrastructure/rust/ci/native_business_fixture.py seed
+    - name: Seed isolated security and compliance fixtures
+      run: python infrastructure/rust/ci/native_security_fixture.py seed
+    - name: Seed combined native runtime
+      run: python infrastructure/rust/ci/native_runtime_fixture.py seed
+    - name: Verify Python reference vectors
+      run: |
+        python -m pip install -e '.[dev]'
+        python -m pytest -q tests/test_rust*.py
+    - name: Install pinned toolchain
+      working-directory: infrastructure/rust
+      run: |
+        channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        rustup toolchain install "$channel" --profile minimal
+    - name: Locked build or explicit lock bootstrap
+      env:
+        BOOTSTRAP_LOCK: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_lock }}
+      run: |
+        args=()
+        if [ "$BOOTSTRAP_LOCK" = true ] && [ ! -f infrastructure/rust/Cargo.lock ]; then args+=(--bootstrap-lock); fi
+        python infrastructure/rust/ci/build_gate.py "${args[@]}" --postgres --report "$RUNNER_TEMP/rust-build-report.json"
+    - name: Verify Rust transfer using Python reference
+      run: python infrastructure/rust/ci/native_ledger_fixture.py verify
+    - name: Verify bank ledger and fees independently in Python
+      run: python infrastructure/rust/ci/native_bank_fixture.py verify
+    - name: Verify payment and autopay ledger independently
+      run: python infrastructure/rust/ci/native_payment_fixture.py verify
+    - name: Verify services and business independently
+      run: python infrastructure/rust/ci/native_business_fixture.py verify
+    - name: Verify security and compliance independently
+      run: python infrastructure/rust/ci/native_security_fixture.py verify
+    - name: Verify combined runtime ledger independently
+      run: python infrastructure/rust/ci/native_runtime_fixture.py verify
+    - name: Record final candidate status (not release approval)
+      run: python -m tools.native_release_status --report "$RUNNER_TEMP/rust-build-report.json" > "$RUNNER_TEMP/native-release-status.json"
+    - name: Preserve Cargo.lock and diagnostic report
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: strict-acceptance-${{ github.run_attempt }}
+        path: |
+          infrastructure/rust/Cargo.lock
+          ${{ runner.temp }}/rust-build-report.json
+          ${{ runner.temp }}/native-release-status.json
+        if-no-files-found: warn
+    - name: Explain acceptance boundary
+      if: always()
+      run: |
+        echo 'Native Ledger: a bootstrap pass tests a candidate lockfile only. Commit the tested Cargo.lock and repeat locked CI. No runtime cutover is authorized.' >> "$GITHUB_STEP_SUMMARY"
+    name: Original strict acceptance (optional)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.strict_acceptance }}
+  summary:
+    name: Full error report / required check
+    needs:
+    - lock
+    - rust_crates
+    - rust_release
+    - rust_format
+    - python_unit
+    - python_pg
+    - security
+    - static
+    - javascript
+    - swift
+    - rust_pg
+    - strict_acceptance
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - name: Collect reports even after failures
+      id: download
+      uses: actions/download-artifact@v4
+      with:
+        pattern: diag-${{ github.run_attempt }}-*
+        path: ${{ runner.temp }}/all-diagnostics
+        merge-multiple: false
+    - name: Collect optional strict acceptance report
+      if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.strict_acceptance }}
+      uses: actions/download-artifact@v4
+      with:
+        name: strict-acceptance-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/all-diagnostics/strict-acceptance
+    - name: Summarize all job and step results
+      if: ${{ always() }}
+      shell: bash
+      env:
+        NEEDS_JSON: ${{ toJSON(needs) }}
+        ALLOW_BOOTSTRAP: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_lock }}
+        STRICT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.strict_acceptance }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/all-diagnostics"
+        python3 - <<'PYCODE'
+        import json, os, pathlib
+        root=pathlib.Path(os.environ['RUNNER_TEMP'],'all-diagnostics')
+        needs=json.loads(os.environ['NEEDS_JSON'])
+        reports=[]
+        for path in sorted(root.rglob('result.json')):
+            reports.append(json.loads(path.read_text()))
+        strict_requested=os.environ.get('STRICT_REQUESTED')=='true'
+        bootstrap=needs['lock']['outputs'].get('candidate')=='true'
+        allow_bootstrap=os.environ.get('ALLOW_BOOTSTRAP')=='true'
+        required={k:v['result'] for k,v in needs.items() if k!='strict_acceptance' or strict_requested}
+        failed=[k for k,v in required.items() if v!='success']
+        lines=['# SpyderPay — full repository diagnostics','', '| Job group | Result |','|---|---|']
+        lines += [f'| {k} | {v["result"]} |' for k,v in needs.items()]
+        lines += ['', '## Individual checks','', '| Job | Check | Outcome |','|---|---|---|']
+        for report in reports:
+            for k,v in report['steps'].items():
+                lines.append(f'| {report["job"]} | {k} | {v["outcome"]} |')
+        lines += ['', f'Candidate lockfile: {bootstrap}', f'Diagnostic reports collected: {len(reports)} (rerun all jobs for a complete fresh archive).', 'Skipped checks are not passes; compilation failures can block dependent tests. Diagnostic run is not release or real-money approval.']
+        if bootstrap and not allow_bootstrap:
+            lines.append('Cargo.lock was absent. Commit the candidate lockfile and rerun locked CI.')
+        if failed: lines.append('Failed/blocked required job groups: '+', '.join(failed))
+        summary='\n'.join(lines)+'\n'
+        (root/'SUMMARY.md').write_text(summary)
+        (root/'summary.json').write_text(json.dumps({'jobs':required,'all_jobs':{k:v['result'] for k,v in needs.items()},'reports':reports,'candidate_lock':bootstrap,'failed_or_blocked_groups':failed,'release_approved':False},indent=2)+'\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write(summary)
+        print(summary)
+        raise SystemExit(bool(failed or (bootstrap and not allow_bootstrap)))
+        PYCODE
+    - name: Upload combined error report
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: spyderpay-all-errors-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/all-diagnostics/
+        if-no-files-found: error
+        retention-days: 7
