@@ -1,0 +1,65 @@
+{
+  "autopay": {
+    "balances": [
+      {
+        "virtual-alice": 3380000,
+        "virtual-bob": 1500000,
+        "virtual-merchant": 120000,
+        "virtual-p2p-fees": 0,
+        "virtual-reserve": 10000000
+      },
+      {
+        "virtual-alice": 3260000,
+        "virtual-bob": 1500000,
+        "virtual-merchant": 240000,
+        "virtual-p2p-fees": 0,
+        "virtual-reserve": 10000000
+      },
+      {
+        "virtual-alice": 3140000,
+        "virtual-bob": 1500000,
+        "virtual-merchant": 360000,
+        "virtual-p2p-fees": 0,
+        "virtual-reserve": 10000000
+      }
+    ],
+    "paid_runs": 3,
+    "state": "completed"
+  },
+  "business": {
+    "balances": {
+      "virtual-alice": 3300000,
+      "virtual-bob": 1500000,
+      "virtual-merchant": 200000,
+      "virtual-p2p-fees": 0,
+      "virtual-reserve": 10000000
+    },
+    "event_types": [
+      "invoice.created",
+      "invoice.paid",
+      "invoice.refund"
+    ],
+    "report": {
+      "gross": 250000,
+      "net": 200000,
+      "refunded": 50000
+    }
+  },
+  "services": {
+    "balances": {
+      "virtual-alice": 3300000,
+      "virtual-bob": 1500000,
+      "virtual-merchant": 200000,
+      "virtual-p2p-fees": 0,
+      "virtual-reserve": 10000000
+    },
+    "debts": [
+      200000,
+      100000,
+      120000,
+      0
+    ],
+    "reason": "service_debt_changed",
+    "state": "paused"
+  }
+}

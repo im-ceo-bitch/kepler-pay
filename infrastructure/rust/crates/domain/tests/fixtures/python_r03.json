@@ -1,0 +1,38 @@
+{
+  "after_full_refund": {
+    "virtual-alice": 3500000,
+    "virtual-bob": 1500000,
+    "virtual-merchant": 0,
+    "virtual-p2p-fees": 0,
+    "virtual-reserve": 10000000
+  },
+  "after_partial_refund": {
+    "virtual-alice": 3400000,
+    "virtual-bob": 1500000,
+    "virtual-merchant": 100000,
+    "virtual-p2p-fees": 0,
+    "virtual-reserve": 10000000
+  },
+  "after_payment": {
+    "virtual-alice": 3350000,
+    "virtual-bob": 1500000,
+    "virtual-merchant": 150000,
+    "virtual-p2p-fees": 0,
+    "virtual-reserve": 10000000
+  },
+  "after_transfer": {
+    "virtual-alice": 3399500,
+    "virtual-bob": 1600000,
+    "virtual-merchant": 0,
+    "virtual-p2p-fees": 500,
+    "virtual-reserve": 10000000
+  },
+  "receipt_fiscal": false,
+  "refunded_total": 150000,
+  "transfer": {
+    "amount": 100000,
+    "fee": 500,
+    "state": "settled",
+    "total": 100500
+  }
+}

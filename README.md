@@ -1,4 +1,4 @@
-# SpyderPay Core 0.23.0 — pre-license / cumulative blocks 1–10
+# SpyderPay Core 0.29.0 — pre-license / Rust Migration R06 candidate
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v023.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v024.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -111,3 +111,56 @@ local emergency stop, HMAC decision journal and operator CLI. See
 - `python -m tools.sandbox_recovery --help`: offline dual SQLite snapshot and isolated drill; never an active restore.
 - `infrastructure/systemd/spyderpay-sandbox-autopay.{service,timer}`: optional private single-node scheduler, not installed automatically.
 - `infrastructure/operations/sandbox-readiness-v23.md`: operator instructions and boundaries.
+
+## Rust Migration R01 (0.24.0)
+`infrastructure/rust` is a separate Cargo Workspace (domain, storage, API).
+The Rust process is loopback-only, test-only and exposes health checks only.
+`/health/ready` always fails closed; `/health/db` separately probes schema v9
+using a dedicated restricted test role. Python remains the only payment runtime.
+See `docs/RELEASE_V24_RU.md` for setup, boundaries, checks and R02 scope.
+Run `make rust-check`, `make rust-test` and `make rust-pg` (disposable DB only).
+The optional CI workflow is a reviewed-install template, not active on ZIP apply.
+
+## Rust Migration R02 (0.25.0)
+Isolated Rust ledger and virtual-bank reference: checked whole-UZS postings,
+replay audit, idempotency, route selection and evidence matching. Separate
+PostgreSQL event-log lab (`spyderpay_rust_lab`, fixed synthetic tenant), not the
+existing `sp_*` schema. Python remains the sole API/payment runtime; Rust HTTP
+financial routes are still blocked. See `docs/RELEASE_V25_RU.md` for limits,
+reference vectors, and separate lab setup. `make rust-r02-vectors` checks the
+Python source vector; `make rust-test` and `make rust-ledger-pg` run Rust tests
+on a machine with Cargo and, for the latter, a fresh PostgreSQL lab database.
+
+## Rust Migration R03 (0.26.0)
+
+Private `spyderpay-domain::cards_payments::CardLab` adds a synthetic card,
+P2P and merchant payment/refund state machine over the same double-entry
+Ledger implementation. It uses a fresh isolated in-memory bank, not the R02
+PostgreSQL event journal or Python's database. The HTTP API remains health-only.
+`make rust-r03-vectors` replays actual Python reference scenarios; `make rust-r03-test`
+requires Cargo and executes the Rust comparison and adversarial tests.
+See `docs/RELEASE_V26_RU.md` for scope, limitations and verification status.
+
+## Rust Migration R04 (0.27.0)
+
+`cards_payments::recurring_business` extends the isolated R03 CardLab with
+bounded OTP-confirmed recurring mandates, UTC calendar scheduling, service
+billing and debt checks, saved accounts, merchant desks, scoped partner orders,
+HMAC-signed event snapshots and reports. All money movements use the R03 ledger
+and shared card limits. The sandbox remains memory-only; no HTTP money routes,
+durable worker or external providers. Python remains the active runtime.
+`make rust-r04-vectors` replays Python scenarios; `make rust-r04-test` runs the
+Rust integration tests (requires Cargo). See `docs/RELEASE_V27_RU.md`.
+
+## Rust Migration R05 (0.28.0)
+
+Изолированная лаборатория: операторская остановка, заморозка underlying account,
+HMAC-журнал решений, ограниченный worker tick, подписанные неизменяемые снимки
+и явное восстановление по внешнему Anchor. `make rust-r05-test`.
+См. [RELEASE_V28_RU](docs/RELEASE_V28_RU.md). Rust runtime не переключён;
+компиляция Rust не подтверждена. Снимки содержат синтетические секреты и требуют
+защищённого хранения, не являются промышленным PostgreSQL-реестром.
+
+## Rust Migration R06 (0.29.0) — acceptance candidate, NOT cutover
+
+R06 adds a dedicated PostgreSQL checkpoint store for the private CardLab and a transactional worker tick with expected-anchor concurrency control. The HTTP server remains diagnostics-only; `/health/migration` explicitly reports that cutover is prohibited. The Python runtime remains unchanged and authoritative. See [R06 release and acceptance](docs/RELEASE_V29_RU.md). The ZIP workflow cannot install `.github` changes; review and separately install the example Rust workflow to obtain actual build results.

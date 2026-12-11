@@ -1,0 +1,104 @@
+{
+  "bank": {
+    "virtual-alice": 3450000,
+    "virtual-bob": 1525000,
+    "virtual-reserve": 10025000
+  },
+  "operations": [
+    {
+      "command": {
+        "actor": "virtual-alice",
+        "amount": 100000,
+        "key": "wallet-demo-001",
+        "source": "wallet-alice",
+        "target": "wallet-bob",
+        "type": "wallet_transfer"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "actor": "virtual-alice",
+        "amount": 100000,
+        "key": "wallet-demo-001",
+        "source": "wallet-alice",
+        "target": "wallet-bob",
+        "type": "wallet_transfer"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "actor": "virtual-alice",
+        "amount": 25000,
+        "key": "wallet-demo-002",
+        "source": "wallet-alice",
+        "target": "wallet-bob",
+        "type": "wallet_transfer"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "instruction": {
+          "amount": 50000,
+          "beneficiary": "virtual-card-alice",
+          "direction": "deposit",
+          "provider": "sandbox-virtual",
+          "reference": "sp-00000000-0000-4000-8000-000000000001",
+          "tenant": "tenant-rust-lab"
+        },
+        "type": "bank"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "instruction": {
+          "amount": 25000,
+          "beneficiary": "virtual-card-bob",
+          "direction": "withdrawal",
+          "provider": "sandbox-virtual",
+          "reference": "sp-00000000-0000-4000-8000-000000000002",
+          "tenant": "tenant-rust-lab"
+        },
+        "type": "bank"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "instruction": {
+          "amount": 50000,
+          "beneficiary": "virtual-card-alice",
+          "direction": "deposit",
+          "provider": "sandbox-virtual",
+          "reference": "sp-00000000-0000-4000-8000-000000000001",
+          "tenant": "tenant-rust-lab"
+        },
+        "type": "bank"
+      },
+      "expected": "settled"
+    },
+    {
+      "command": {
+        "instruction": {
+          "amount": 4000000,
+          "beneficiary": "virtual-card-alice",
+          "direction": "deposit",
+          "provider": "sandbox-virtual",
+          "reference": "sp-00000000-0000-4000-8000-000000000003",
+          "tenant": "tenant-rust-lab"
+        },
+        "type": "bank"
+      },
+      "expected": "failed"
+    }
+  ],
+  "wallet": {
+    "wallet-alice": 3375000,
+    "wallet-bob": 1625000,
+    "wallet-clearing": -5000000,
+    "wallet-merchant": 0
+  }
+}

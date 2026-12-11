@@ -1,0 +1,11 @@
+[package]
+name = "spyderpay-storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+spyderpay-domain.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
