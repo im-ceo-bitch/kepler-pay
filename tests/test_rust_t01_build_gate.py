@@ -17,7 +17,7 @@ def fixture(tmp_path):
 
 def test_plan_keeps_lock_and_requires_all_pg_tests():
     plan = gate.command_plan('1.93.1', True)
-    assert [s for s, _, _ in plan] == ['check', 'unit', 'pg-http_contract', 'pg-r02_pg', 'pg-r06_runtime_pg', 'pg-lab_http_pg', 'release']
+    assert [s for s, _, _ in plan] == ['check', 'unit', 'pg-native_runtime_pg', 'pg-http_contract', 'pg-r02_pg', 'pg-r06_runtime_pg', 'pg-lab_http_pg', 'pg-native_ledger_pg', 'pg-native_bank_pg', 'pg-native_payment_pg', 'pg-native_business_pg', 'pg-native_security_pg', 'release']
     assert all('--locked' in cmd and cmd[1] == '+1.93.1' for _, cmd, _ in plan)
     assert all('--exact' in cmd and test in cmd for _, cmd, test in plan if test)
 

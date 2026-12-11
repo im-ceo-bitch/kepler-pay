@@ -1,8 +1,8 @@
 //! R02 append-only experiment in a separate disposable PostgreSQL database.
 //! Never connect to sp_accounts/sp_postings or use from the HTTP server.
 use spyderpay_domain::{banking::Outcome,ledger::{Command,Error,Lab,Snapshot}};
-use sqlx::{postgres::{PgConnectOptions,PgPoolOptions,PgSslMode},PgPool,Postgres,Transaction};
-use std::{str::FromStr,time::Duration};
+use sqlx::{PgPool,Postgres,Transaction};
+use crate::config::Database;
 
 const MAX_EVENTS: usize = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,10 +14,7 @@ impl From<sqlx::Error> for LabError { fn from(_:sqlx::Error)->Self {Self::Storag
 pub struct LabStore { pool:PgPool }
 impl LabStore {
     pub fn local(dsn:&str)->Result<Self,LabError> {
-        if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")) || dsn.contains('?') || dsn.contains('#') {return Err(LabError::Config);}
-        let opts=PgConnectOptions::from_str(dsn).map_err(|_|LabError::Config)?;
-        if !matches!(opts.get_host(),"127.0.0.1"|"::1") || opts.get_socket().is_some() || opts.get_options().is_some() || opts.get_database()!=Some("spyderpay_rust_lab") || opts.get_username()!="spyder_rust_lab" {return Err(LabError::Config);}
-        let pool=PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(3)).connect_lazy_with(opts.ssl_mode(PgSslMode::Disable));
+        let pool=Database::Reference.pool(dsn).map_err(|_|LabError::Config)?;
         Ok(Self{pool})
     }
     async fn begin(&self)->Result<Transaction<'_,Postgres>,LabError> {

@@ -1,8 +1,8 @@
 //! R06 isolated, trusted sandbox state store. Not a customer API or live ledger.
 //! The caller must use an independently trusted anchor when loading or committing.
 use spyderpay_domain::cards_payments::{CardLab, Fault, recurring_business::RunResult, security::{Anchor, MAX_SNAPSHOT_BYTES}};
-use sqlx::{postgres::{PgConnectOptions, PgPoolOptions, PgSslMode}, PgPool, Postgres, Transaction};
-use std::{str::FromStr, time::Duration};
+use sqlx::{PgPool, Postgres, Transaction};
+use crate::config::Database;
 use crate::projection;
 
 const MAX_GENERATION: u64 = 1000;
@@ -15,23 +15,15 @@ impl From<Fault> for RuntimeError { fn from(value: Fault) -> Self { Self::Domain
 pub struct RuntimeStore { pool: PgPool, database: &'static str }
 impl RuntimeStore {
     pub fn local(dsn: &str) -> Result<Self, RuntimeError> {
-        Self::for_database(dsn, "spyderpay_rust_runtime")
+        Self::for_database(dsn, Database::Runtime)
     }
     /// Dedicated disposable HTTP integration-test database; never the main runtime.
     pub fn local_http_test(dsn: &str) -> Result<Self, RuntimeError> {
-        Self::for_database(dsn, "spyderpay_rust_runtime_http")
+        Self::for_database(dsn, Database::HttpTest)
     }
-    fn for_database(dsn: &str, database: &'static str) -> Result<Self, RuntimeError> {
-        if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")) || dsn.contains('?') || dsn.contains('#') {
-            return Err(RuntimeError::Config);
-        }
-        let opts = PgConnectOptions::from_str(dsn).map_err(|_| RuntimeError::Config)?;
-        if !matches!(opts.get_host(), "127.0.0.1" | "::1") || opts.get_socket().is_some() || opts.get_options().is_some()
-            || opts.get_database() != Some(database) || opts.get_username() != "spyder_rust_runtime" {
-            return Err(RuntimeError::Config);
-        }
-        Ok(Self { pool: PgPoolOptions::new().max_connections(4).acquire_timeout(Duration::from_secs(3))
-            .connect_lazy_with(opts.ssl_mode(PgSslMode::Disable)), database })
+    fn for_database(dsn: &str, database: Database) -> Result<Self, RuntimeError> {
+        let pool = database.pool(dsn).map_err(|_| RuntimeError::Config)?;
+        Ok(Self { pool, database: database.name() })
     }
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, RuntimeError> {
         let mut tx = self.pool.begin().await?;

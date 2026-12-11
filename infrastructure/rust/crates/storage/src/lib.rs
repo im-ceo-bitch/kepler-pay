@@ -3,12 +3,14 @@
 pub mod lab;
 pub mod checkpoint;
 pub mod runtime;
+pub mod native_ledger;
 mod projection;
+mod config;
 
 use spyderpay_domain::SCHEMA_VERSION;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use config::Database;
 use sqlx::PgPool;
-use std::{str::FromStr, time::Duration};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeError {
@@ -26,26 +28,7 @@ impl SchemaProbe {
     /// Connect lazily; the DSN is never included in errors or health responses.
     /// Only loopback test databases, with a dedicated probe login, are supported.
     pub fn local(dsn: &str) -> Result<Self, ProbeError> {
-        if !(dsn.starts_with("postgres://") || dsn.starts_with("postgresql://"))
-            || dsn.contains('?')
-            || dsn.contains('#')
-        {
-            return Err(ProbeError::InvalidConfig);
-        }
-        let options = PgConnectOptions::from_str(dsn).map_err(|_| ProbeError::InvalidConfig)?;
-        if !matches!(options.get_host(), "127.0.0.1" | "::1")
-            || options.get_socket().is_some()
-            || options.get_options().is_some()
-            || options.get_database() != Some("spyderpay_test")
-            || options.get_username() != "spyder_rust_probe"
-        {
-            return Err(ProbeError::InvalidConfig);
-        }
-        let options = options.ssl_mode(PgSslMode::Disable);
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .acquire_timeout(Duration::from_secs(2))
-            .connect_lazy_with(options);
+        let pool = Database::Probe.pool(dsn).map_err(|_| ProbeError::InvalidConfig)?;
         Ok(Self { pool })
     }
 

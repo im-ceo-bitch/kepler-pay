@@ -2,7 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod lab_api;
+pub mod native_api;
 mod lab_security;
+
+/// Safe build identification: no configuration, network or secrets are read.
+pub fn release_identity(binary: &str) -> String {
+    format!("{binary} {} synthetic-only real-money=false", env!("CARGO_PKG_VERSION"))
+}
 
 use axum::{
     body::to_bytes,

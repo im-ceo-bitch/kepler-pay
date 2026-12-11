@@ -1,6 +1,6 @@
 # Install separately under .github/workflows/spyderpay-rust.yml.
 # The permanent ZIP workflow prohibits modifying .github.
-name: SpyderPay Rust T06 acceptance
+name: SpyderPay Rust Native Final Candidate acceptance
 on:
   workflow_dispatch:
     inputs:
@@ -11,10 +11,15 @@ on:
   push:
     paths:
       - 'infrastructure/rust/**'
+      - '.github/workflows/spyderpay-rust.yml'
+      - 'spyderpay_core/**'
+      - 'tests/test_rust*'
   pull_request:
     paths:
       - 'infrastructure/rust/**'
       - '.github/workflows/spyderpay-rust.yml'
+      - 'spyderpay_core/**'
+      - 'tests/test_rust*'
 permissions:
   contents: read
 jobs:
@@ -39,6 +44,12 @@ jobs:
       SPYDERPAY_RUST_PG_DSN: postgresql://spyder_rust_probe:ci-only-probe-password@127.0.0.1:5432/spyderpay_test
       SPYDERPAY_RUST_LAB_DSN: postgresql://spyder_rust_lab:ci-only-lab-password@127.0.0.1:5432/spyderpay_rust_lab
       SPYDERPAY_RUST_HTTP_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime_http
+      SPYDERPAY_RUST_NATIVE_LEDGER_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_ledger
+      SPYDERPAY_RUST_NATIVE_BANK_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_bank
+      SPYDERPAY_RUST_NATIVE_PAYMENT_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_payment
+      SPYDERPAY_RUST_NATIVE_RUNTIME_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_runtime
+      SPYDERPAY_RUST_NATIVE_SECURITY_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_security
+      SPYDERPAY_RUST_NATIVE_BUSINESS_DSN: postgresql://spyder_rust_native_ledger:ci-only-native-password@127.0.0.1:5432/spyderpay_rust_native_business
       SPYDERPAY_RUST_RUNTIME_DSN: postgresql://spyder_rust_runtime:ci-only-runtime-password@127.0.0.1:5432/spyderpay_rust_runtime
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -96,10 +107,22 @@ jobs:
           with psycopg.connect(dsn, autocommit=True) as conn:
               conn.execute(sql)
           PYCODE
+      - name: Seed existing v9 schema for native ledger parity
+        run: python infrastructure/rust/ci/native_ledger_fixture.py seed
+      - name: Seed native card bank fixtures
+        run: python infrastructure/rust/ci/native_bank_fixture.py seed
+      - name: Seed isolated payment and autopay fixtures
+        run: python infrastructure/rust/ci/native_payment_fixture.py seed
+      - name: Seed isolated services and business fixtures
+        run: python infrastructure/rust/ci/native_business_fixture.py seed
+      - name: Seed isolated security and compliance fixtures
+        run: python infrastructure/rust/ci/native_security_fixture.py seed
+      - name: Seed combined native runtime
+        run: python infrastructure/rust/ci/native_runtime_fixture.py seed
       - name: Verify Python reference vectors
         run: |
           python -m pip install -e '.[dev]'
-          python -m pytest -q tests/test_rust_r02_vectors.py tests/test_rust_r03_vectors.py tests/test_rust_r04_vectors.py
+          python -m pytest -q tests/test_rust*.py
       - name: Install pinned toolchain
         working-directory: infrastructure/rust
         run: |
@@ -112,16 +135,31 @@ jobs:
           args=()
           if [ "$BOOTSTRAP_LOCK" = true ]; then args+=(--bootstrap-lock); fi
           python infrastructure/rust/ci/build_gate.py "${args[@]}" --postgres --report "$RUNNER_TEMP/rust-build-report.json"
+      - name: Verify Rust transfer using Python reference
+        run: python infrastructure/rust/ci/native_ledger_fixture.py verify
+      - name: Verify bank ledger and fees independently in Python
+        run: python infrastructure/rust/ci/native_bank_fixture.py verify
+      - name: Verify payment and autopay ledger independently
+        run: python infrastructure/rust/ci/native_payment_fixture.py verify
+      - name: Verify services and business independently
+        run: python infrastructure/rust/ci/native_business_fixture.py verify
+      - name: Verify security and compliance independently
+        run: python infrastructure/rust/ci/native_security_fixture.py verify
+      - name: Verify combined runtime ledger independently
+        run: python infrastructure/rust/ci/native_runtime_fixture.py verify
+      - name: Record final candidate status (not release approval)
+        run: python -m tools.native_release_status --report "$RUNNER_TEMP/rust-build-report.json" > "$RUNNER_TEMP/native-release-status.json"
       - name: Preserve Cargo.lock and diagnostic report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: rust-t06-${{ github.run_id }}-${{ github.run_attempt }}
+          name: rust-native08-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             infrastructure/rust/Cargo.lock
             ${{ runner.temp }}/rust-build-report.json
+            ${{ runner.temp }}/native-release-status.json
           if-no-files-found: warn
       - name: Explain acceptance boundary
         if: always()
         run: |
-          echo 'T06: a bootstrap pass tests a candidate lockfile only. Commit the tested Cargo.lock and repeat locked CI. No runtime cutover is authorized.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Native Ledger: a bootstrap pass tests a candidate lockfile only. Commit the tested Cargo.lock and repeat locked CI. No runtime cutover is authorized.' >> "$GITHUB_STEP_SUMMARY"

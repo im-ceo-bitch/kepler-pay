@@ -80,4 +80,9 @@ async fn run()->Result<(),&'static str>{
     }
 }
 #[tokio::main]
-async fn main()->ExitCode{match run().await{Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("Lab refused: {e}");ExitCode::FAILURE}}}
+async fn main()->ExitCode{
+    if env::args().skip(1).eq(["--version"].map(String::from)) {
+        println!("{}", spyderpay_api::release_identity("spyderpay-lab"));
+        return ExitCode::SUCCESS;
+    }
+    match run().await{Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("Lab refused: {e}");ExitCode::FAILURE}}}

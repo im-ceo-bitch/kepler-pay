@@ -1,4 +1,4 @@
-# SpyderPay Core 0.35.0 — T06 migration acceptance candidate
+# SpyderPay Core 0.43.0 — Rust Native Final Acceptance candidate
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v035.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v043.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -189,3 +189,36 @@ See `docs/RELEASE_V34_RU.md`. Operator-only synthetic bank instructions, status 
 - `python -m tools.rust_migration_status`: static route inventory and server language share; no promotion authority.
 - Updated Rust CI requires four PostgreSQL scenarios, including the isolated HTTP test. Replace the installed `.github/workflows/spyderpay-rust.yml` manually with `infrastructure/rust/ci/rust-foundation.yml.example`.
 - Rust build, full v3 parity and migration of live/reference data remain unverified. Python remains the serving runtime; real-money and Rust cutover are disabled.
+
+## Native Core 01 — Foundation (0.36.0)
+- `docs/RELEASE_V36_RU.md`: consolidated connection policy, real release-binary smoke gate and unresolved compiler prerequisite.
+- Replace `.github/workflows/spyderpay-rust.yml` with `infrastructure/rust/ci/rust-foundation.yml.example` separately.
+- No runtime cutover; Python API remains authoritative.
+
+## Native Core 02 — Financial Ledger (0.37.0)
+- `docs/RELEASE_V37_RU.md`: direct v9 transfer port, differential CI and remaining gates.
+
+## Native Core 03 — Banking & Card Processing (0.38.0)
+- `docs/RELEASE_V38_RU.md`: synthetic card processing directly on the native PostgreSQL ledger, mandatory bank E2E and independent balance verification. No public API or real bank activation.
+
+## Native Core 04 — Payment & Autopay (0.39.0)
+- `docs/RELEASE_V39_RU.md`: synthetic merchant checkout, partial refunds, signed recurring consent, bounded due processing on v9 ledger. Separate seventh PostgreSQL CI scenario. No public API, QR protocol, or production activation.
+
+## Native Core 05 — Services, Business & Partners (0.40.0)
+
+Private native PostgreSQL fixture for seven service categories, accounts, derived debt,
+customer templates, one-time service payments, stores, desks, orders, refund-aware
+reports and signed desk-scoped event polling. Uses NativePayment and NativeLedger;
+no second balance store. No public HTTP adapter, network webhooks or real money.
+See `docs/RELEASE_V40_RU.md`. Install the updated workflow separately and require
+locked Cargo + PostgreSQL acceptance before exposing this module or changing runtime.
+
+## Native Core 06 — Security & Compliance (0.41.0)
+
+See [release notes](docs/RELEASE_V41_RU.md). The private native security contour authenticates synthetic sessions and checks existing v9 compliance records in the transfer transaction. No OIDC, live KYC or public API is enabled. Python remains authoritative.
+
+## Native Core 07 — Unified Runtime (0.42.0)
+See [release notes](docs/RELEASE_V42_RU.md). Native synthetic runtime is opt-in, loopback only. Only the account-directory response matches a v3 shape; v3 writes stay disabled.
+
+## Native Core 08 — Final Acceptance (0.43.0)
+See [release notes](docs/RELEASE_V43_RU.md). This is not 1.0.0: the native candidate remains loopback-only, Python v3 stays authoritative, and no cutover or real money is authorized.
