@@ -2,6 +2,7 @@
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import pytest
+import re
 from spyderpay_core.postgres.compliance import evaluate, POLICY
 from spyderpay_core.ledger import PaymentError
 ROOT = Path(__file__).resolve().parents[1] / 'infrastructure/rust'
@@ -31,9 +32,9 @@ def test_security_isolated_and_required():
 def test_scope_auth_and_compliance_in_same_transaction():
     code = (ROOT/'crates/storage/src/native_ledger/security.rs').read_text()
     ledger = (ROOT/'crates/storage/src/native_ledger.rs').read_text()
-    assert 'NativeLedger::transfer_in(tx,role.customer()?' in code
+    assert re.search(r'NativeLedger::transfer_in\(\s*tx,\s*role\.customer\(\)\?', code)
     assert 'FOR UPDATE' in code and 'spyderpay-risk-owner-v1' in code
-    assert ledger.index('security::enforce_transfer(&mut tx') < ledger.index('Self::post(&mut tx,actor.subject(),"transfer"')
+    assert ledger.index('security::enforce_transfer(&mut tx') < re.search(r'Self::post\(\s*&mut tx,\s*actor\.subject\(\),\s*"transfer"', ledger).start()
     schema = (ROOT/'ci/native_security.sql').read_text()
     assert 'token_hash text UNIQUE' in schema and 'UPDATE(revoked_at)' in schema
     assert not any('GRANT UPDATE' in line or 'GRANT DELETE' in line for line in schema.splitlines())

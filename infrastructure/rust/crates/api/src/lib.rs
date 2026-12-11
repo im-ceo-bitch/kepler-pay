@@ -2,12 +2,15 @@
 #![forbid(unsafe_code)]
 
 pub mod lab_api;
-pub mod native_api;
 mod lab_security;
+pub mod native_api;
 
 /// Safe build identification: no configuration, network or secrets are read.
 pub fn release_identity(binary: &str) -> String {
-    format!("{binary} {} synthetic-only real-money=false", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{binary} {} synthetic-only real-money=false",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 use axum::{
@@ -95,7 +98,12 @@ struct MigrationStatus {
     cutover_allowed: bool,
 }
 async fn migration_status() -> Json<MigrationStatus> {
-    Json(MigrationStatus { runtime: "rust_shadow", customer_traffic: false, real_money: false, cutover_allowed: false })
+    Json(MigrationStatus {
+        runtime: "rust_shadow",
+        customer_traffic: false,
+        real_money: false,
+        cutover_allowed: false,
+    })
 }
 
 async fn database_ready(State(state): State<AppState>) -> Response {
@@ -105,7 +113,14 @@ async fn database_ready(State(state): State<AppState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(DbReady { db_ready: ready, real_money: false })).into_response()
+    (
+        status,
+        Json(DbReady {
+            db_ready: ready,
+            real_money: false,
+        }),
+    )
+        .into_response()
 }
 
 async fn unimplemented(uri: Uri) -> Response {
@@ -118,12 +133,17 @@ async fn unimplemented(uri: Uri) -> Response {
 
 async fn boundary(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let is_health = matches!(path, "/health/live" | "/health/db" | "/health/ready" | "/health/migration");
+    let is_health = matches!(
+        path,
+        "/health/live" | "/health/db" | "/health/ready" | "/health/migration"
+    );
     let mut response = if request.uri().query().is_some()
         || path.len() > 220
         || path.contains("//")
         || path.ends_with('/')
-        || !path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'))
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'))
     {
         error(StatusCode::BAD_REQUEST, "invalid_request_target")
     } else if is_health && request.method() != Method::GET {
@@ -133,7 +153,8 @@ async fn boundary(request: Request, next: Next) -> Response {
         let (parts, body) = request.into_parts();
         match tokio::time::timeout(Duration::from_millis(500), to_bytes(body, 0)).await {
             Ok(Ok(bytes)) if bytes.is_empty() => {
-                next.run(Request::from_parts(parts, axum::body::Body::empty())).await
+                next.run(Request::from_parts(parts, axum::body::Body::empty()))
+                    .await
             }
             _ => error(StatusCode::BAD_REQUEST, "unexpected_body"),
         }
@@ -143,10 +164,16 @@ async fn boundary(request: Request, next: Next) -> Response {
     };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    headers.insert("content-security-policy", HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
     response
 }
 

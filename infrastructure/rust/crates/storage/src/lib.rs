@@ -1,14 +1,14 @@
 //! Read-only PostgreSQL schema probe. Never runs migrations or accesses balances.
 #![forbid(unsafe_code)]
-pub mod lab;
 pub mod checkpoint;
-pub mod runtime;
+mod config;
+pub mod lab;
 pub mod native_ledger;
 mod projection;
-mod config;
+pub mod runtime;
 
-use spyderpay_domain::SCHEMA_VERSION;
 use config::Database;
+use spyderpay_domain::SCHEMA_VERSION;
 use sqlx::PgPool;
 use std::time::Duration;
 
@@ -28,7 +28,9 @@ impl SchemaProbe {
     /// Connect lazily; the DSN is never included in errors or health responses.
     /// Only loopback test databases, with a dedicated probe login, are supported.
     pub fn local(dsn: &str) -> Result<Self, ProbeError> {
-        let pool = Database::Probe.pool(dsn).map_err(|_| ProbeError::InvalidConfig)?;
+        let pool = Database::Probe
+            .pool(dsn)
+            .map_err(|_| ProbeError::InvalidConfig)?;
         Ok(Self { pool })
     }
 
@@ -39,9 +41,15 @@ impl SchemaProbe {
     }
 
     async fn check_inner(&self) -> Result<(), ProbeError> {
-        let mut tx = self.pool.begin().await.map_err(|_| ProbeError::Unavailable)?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ProbeError::Unavailable)?;
         sqlx::query("SET TRANSACTION READ ONLY")
-            .execute(&mut *tx).await.map_err(|_| ProbeError::Unavailable)?;
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ProbeError::Unavailable)?;
         let (version, standby): (Option<i32>, bool) = sqlx::query_as(
             "SELECT max(version), pg_catalog.pg_is_in_recovery() FROM public.sp_schema_version",
         )
@@ -69,9 +77,15 @@ mod tests {
     fn schema_must_match_and_not_be_standby() {
         assert_eq!(validate_schema(Some(9), false), Ok(()));
         for v in [None, Some(8), Some(10)] {
-            assert_eq!(validate_schema(v, false), Err(ProbeError::IncompatibleSchema));
+            assert_eq!(
+                validate_schema(v, false),
+                Err(ProbeError::IncompatibleSchema)
+            );
         }
-        assert_eq!(validate_schema(Some(9), true), Err(ProbeError::IncompatibleSchema));
+        assert_eq!(
+            validate_schema(Some(9), true),
+            Err(ProbeError::IncompatibleSchema)
+        );
     }
 
     #[tokio::test]
@@ -82,8 +96,13 @@ mod tests {
             "postgres://spyder_rust_probe@127.0.0.1/production",
             "postgres://postgres@127.0.0.1/spyderpay_test",
         ] {
-            assert!(matches!(SchemaProbe::local(dsn), Err(ProbeError::InvalidConfig)));
+            assert!(matches!(
+                SchemaProbe::local(dsn),
+                Err(ProbeError::InvalidConfig)
+            ));
         }
-        assert!(SchemaProbe::local("postgres://spyder_rust_probe@127.0.0.1/spyderpay_test").is_ok());
+        assert!(
+            SchemaProbe::local("postgres://spyder_rust_probe@127.0.0.1/spyderpay_test").is_ok()
+        );
     }
 }

@@ -1,4 +1,4 @@
-# SpyderPay Core 0.43.0 — Rust Native Final Acceptance candidate
+# SpyderPay Core 0.43.0-r1 — Rust CI repair candidate
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v043.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v043-r1.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -222,3 +222,6 @@ See [release notes](docs/RELEASE_V42_RU.md). Native synthetic runtime is opt-in,
 
 ## Native Core 08 — Final Acceptance (0.43.0)
 See [release notes](docs/RELEASE_V43_RU.md). This is not 1.0.0: the native candidate remains loopback-only, Python v3 stays authoritative, and no cutover or real money is authorized.
+
+## CI repair revision 0.43.0-r1
+See `docs/RELEASE_V43_R1_RU.md`. Candidate Cargo.lock from GitHub run 131927406720 is committed unchanged; repeat the full diagnostics workflow with locked dependencies. No runtime cutover.

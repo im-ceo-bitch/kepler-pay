@@ -1,4 +1,5 @@
 import importlib.util
+import re
 from pathlib import Path
 from tools.native_release_status import status
 
@@ -22,7 +23,7 @@ def test_forged_pass_is_not_acceptance():
 
 def test_bounded_runtime_admission():
     src = (RUST/'crates/api/src/native_api.rs').read_text()
-    assert 'let _read_permit=' in src
+    assert re.search(r'let _read_permit\s*=', src)
     revoke = src.split('async fn revoke(',1)[1].split('async fn fallback',1)[0]
     assert 'try_acquire_owned' in revoke and 'tokio::spawn' in revoke
     assert 'exhausted_slots_reject_reads_without_database_access' in src

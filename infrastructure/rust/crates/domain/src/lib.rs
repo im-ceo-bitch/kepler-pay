@@ -1,8 +1,8 @@
 //! Shared pre-license domain primitives and isolated R02 reference ledger.
 #![forbid(unsafe_code)]
-pub mod ledger;
 pub mod banking;
 pub mod cards_payments;
+pub mod ledger;
 
 pub const API_VERSION: u8 = 3;
 pub const SCHEMA_VERSION: i32 = 9;

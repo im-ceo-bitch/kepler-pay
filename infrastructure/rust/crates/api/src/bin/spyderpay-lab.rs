@@ -1,19 +1,44 @@
 //! Explicit local laboratory entry point; the default shadow server is unchanged.
 #![forbid(unsafe_code)]
-use spyderpay_api::{lab_api::{self,LabState},validate_config};
+use spyderpay_api::{
+    lab_api::{self, LabState},
+    validate_config,
+};
+use spyderpay_domain::banking::{Direction, Instruction};
 use spyderpay_domain::cards_payments::security::Anchor;
 use spyderpay_storage::runtime::RuntimeStore;
-use std::{env,process::ExitCode,time::Duration};
-use spyderpay_domain::banking::{Instruction,Direction};
+use std::{env, process::ExitCode, time::Duration};
 
-fn var(name:&str)->Result<String,&'static str>{env::var(name).map_err(|_|"required_lab_environment_missing")}
-fn secret(name:&str)->Result<[u8;32],&'static str>{let key=lab_api::parse_hex(&var(name)?)?;if key==[0;32]{return Err("zero_secret");}Ok(key)}
-fn anchor()->Result<Anchor,&'static str>{let generation=var("SPYDERPAY_LAB_GENERATION")?.parse::<u64>().map_err(|_|"invalid_anchor")?;if generation==0{return Err("invalid_anchor");}Ok(Anchor{generation,digest:lab_api::parse_hex(&var("SPYDERPAY_LAB_DIGEST")?)?})}
-async fn run()->Result<(),&'static str>{
-    if var("SPYDERPAY_RUST_LAB_MODE")?!="synthetic-only"{return Err("synthetic_mode_required");}
-    let store=RuntimeStore::local(&var("SPYDERPAY_RUST_RUNTIME_DSN")?).map_err(|_|"invalid_lab_dsn")?;
-    let key=secret("SPYDERPAY_LAB_KEY")?;
-    let args:Vec<String>=env::args().skip(1).collect();
+fn var(name: &str) -> Result<String, &'static str> {
+    env::var(name).map_err(|_| "required_lab_environment_missing")
+}
+fn secret(name: &str) -> Result<[u8; 32], &'static str> {
+    let key = lab_api::parse_hex(&var(name)?)?;
+    if key == [0; 32] {
+        return Err("zero_secret");
+    }
+    Ok(key)
+}
+fn anchor() -> Result<Anchor, &'static str> {
+    let generation = var("SPYDERPAY_LAB_GENERATION")?
+        .parse::<u64>()
+        .map_err(|_| "invalid_anchor")?;
+    if generation == 0 {
+        return Err("invalid_anchor");
+    }
+    Ok(Anchor {
+        generation,
+        digest: lab_api::parse_hex(&var("SPYDERPAY_LAB_DIGEST")?)?,
+    })
+}
+async fn run() -> Result<(), &'static str> {
+    if var("SPYDERPAY_RUST_LAB_MODE")? != "synthetic-only" {
+        return Err("synthetic_mode_required");
+    }
+    let store =
+        RuntimeStore::local(&var("SPYDERPAY_RUST_RUNTIME_DSN")?).map_err(|_| "invalid_lab_dsn")?;
+    let key = secret("SPYDERPAY_LAB_KEY")?;
+    let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice(){
         [cmd] if cmd=="initialize"=>{let a=store.initialize(&key,lab_api::now()?).await.map_err(|_|"initialize_failed_reconcile_required")?;lab_api::report_anchor(a);Ok(())},
         [cmd,id] if cmd=="issuer-code"=>{
@@ -80,9 +105,16 @@ async fn run()->Result<(),&'static str>{
     }
 }
 #[tokio::main]
-async fn main()->ExitCode{
+async fn main() -> ExitCode {
     if env::args().skip(1).eq(["--version"].map(String::from)) {
         println!("{}", spyderpay_api::release_identity("spyderpay-lab"));
         return ExitCode::SUCCESS;
     }
-    match run().await{Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("Lab refused: {e}");ExitCode::FAILURE}}}
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Lab refused: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

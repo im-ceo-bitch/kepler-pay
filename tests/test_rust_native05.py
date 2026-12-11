@@ -9,7 +9,7 @@ MODULE = ROOT/'crates/storage/src/native_ledger/bank/payment/business.rs'
 
 def test_native_catalogue_matches_reference():
     text = MODULE.read_text()
-    assert {code:(name,category) for code,name,category in re.findall(r'\("([a-z]+)","([^"\n]+)","([a-z]+)"\)', text)} == CATALOG
+    assert {code:(name,category) for code,name,category in re.findall(r'\(\s*"([a-z]+)"\s*,\s*"([^"\n]+)"\s*,\s*"([a-z]+)"\s*,?\s*\)', text)} == CATALOG
 
 
 def test_business_acceptance_is_required_and_isolated():
@@ -27,4 +27,4 @@ def test_service_debt_is_derived_and_event_log_not_writable():
     assert 'SECURITY DEFINER SET search_path=pg_catalog,public' in schema
     assert not any('sp_native_business_events' in line and not line.startswith('GRANT SELECT') for line in schema.splitlines() if line.startswith('GRANT '))
     payment = (MODULE.parent.parent/'payment.rs').read_text()
-    assert payment.index('business::service_can_pay') < payment.index('else if v["cadence"]=="once" {let (j,r)')
+    assert payment.index('business::service_can_pay') < re.search(r'else if v\["cadence"\]\s*==\s*"once"\s*\{\s*let\s*\(j,\s*r\)', payment).start()

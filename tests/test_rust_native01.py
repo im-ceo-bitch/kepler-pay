@@ -1,5 +1,6 @@
 """Control-plane tests. These fixtures never claim to execute Rust binaries."""
 import importlib.util
+import re
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -69,8 +70,8 @@ def test_smoke_rejects_unconfigured_success(tmp_path):
 
 def test_shared_db_policy_is_used_by_all_stores():
     src = ROOT / 'crates/storage/src'
-    assert 'Database::Probe.pool' in (src / 'lib.rs').read_text()
-    assert 'Database::Reference.pool' in (src / 'lab.rs').read_text()
+    assert re.search(r'Database::Probe\s*\.pool', (src / 'lib.rs').read_text())
+    assert re.search(r'Database::Reference\s*\.pool', (src / 'lab.rs').read_text())
     assert 'database.pool' in (src / 'runtime.rs').read_text()
     assert 'Database::HttpTest' in (src / 'runtime.rs').read_text()
     assert 'PgConnectOptions::from_str' in (src / 'config.rs').read_text()
