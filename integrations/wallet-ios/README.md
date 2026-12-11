@@ -36,3 +36,9 @@ or Tangem-compatible and cannot authorize direct terminal debits.
 
 Run `swift test` on Linux/macOS for portable SDK and transport tests. Run an
 actual Xcode build, test IdP MFA, QR camera and NFC on iPhone separately.
+
+### v0.16 synthetic bank cards
+`WalletAPI.bankCards`, `beginBankCardLink`, `beginBankCardAuthentication`, `bankCardChallengeStatus`, `confirmBankCard`, `cancelBankCardChallenge`, `setPrimaryBankCard`, `revokeBankCard` target the optional `/v3/cards/bank` routes. Keep request UUID until recovery; use fresh MFA via token provider for mutations. OTP is a private simulator code, no PAN/CVV. A verified challenge has no payment authority. See `docs/RELEASE_V16_RU.md`. These are SDK functions, not UI screens.
+
+### v0.18 private virtual checkout
+Use `previewSandboxInvoice`, `prepareSandboxCheckout`, existing card authentication with checkout ID/amount, `executeSandboxCheckout`, `sandboxCheckoutStatus`, `cancelSandboxCheckout`, `sandboxPaymentReceipt`. Store request UUID before prepare and recover original status after timeout. Distinct virtual-bank invoice type; never use for PG wallet invoices or partner order confirmation. No production money, fiscal receipt or UI.

@@ -1,0 +1,33 @@
+[Unit]
+Description=SpyderPay private sandbox recurring-payment tick (not production)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=spyderpay-sandbox
+Group=spyderpay-sandbox
+WorkingDirectory=/opt/spyderpay
+EnvironmentFile=/etc/spyderpay/sandbox-worker.env
+Environment=SPYDERPAY_ENV=prelicense
+Environment=SPYDERPAY_HARDENED=no
+Environment=SPYDERPAY_ALLOW_SANDBOX_CREDIT=no
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/spyderpay/venv/bin/python -m spyderpay_core.postgres.autopay_worker
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/spyderpay-sandbox
+TasksMax=32
+MemoryMax=256M

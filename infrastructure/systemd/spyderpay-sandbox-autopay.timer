@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic private SpyderPay sandbox recurring-payment worker
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=spyderpay-sandbox-autopay.service
+
+[Install]
+WantedBy=timers.target

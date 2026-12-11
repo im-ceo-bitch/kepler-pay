@@ -22,6 +22,8 @@ def canonical(value):
 
 
 class SandboxRail:
+    _kind = "legacy"
+
     def __init__(self, path, provider_id, callback_key, *, environment):
         if environment not in ('test', 'sandbox'):
             raise ValueError('sandbox_only')
@@ -44,6 +46,21 @@ class SandboxRail:
                 db.execute('INSERT INTO rail_meta VALUES (?)', (self.provider,))
             elif row['provider'] != self.provider:
                 raise ValueError('sandbox_provider_mismatch')
+            db.execute('CREATE TABLE IF NOT EXISTS rail_kind (kind TEXT PRIMARY KEY)')
+            kind = db.execute('SELECT kind FROM rail_kind').fetchone()
+            if kind is None:
+                if self._kind != 'legacy' and (row is not None or db.execute('SELECT 1 FROM rail_events LIMIT 1').fetchone()):
+                    raise ValueError('virtual_bank_requires_fresh_database')
+                db.execute('INSERT INTO rail_kind VALUES (?)', (self._kind,))
+            elif kind['kind'] != self._kind:
+                raise ValueError('sandbox_rail_kind_mismatch')
+            self._initialize(db)
+
+    def _initialize(self, db):
+        pass
+
+    def _settle(self, db, instruction):
+        return True
 
     @contextmanager
     def _tx(self):
@@ -74,9 +91,10 @@ class SandboxRail:
                 if row['digest'] != instruction.digest:
                     raise PaymentError('sandbox_reference_conflict', 409)
             else:
+                settled = not fail and self._settle(db, instruction)
                 db.execute('INSERT INTO rail_events(ref,digest,direction,amount,beneficiary,status) VALUES(?,?,?,?,?,?)',
                            (ref, instruction.digest, instruction.direction, instruction.amount,
-                            instruction.beneficiary_ref, 'failed' if fail else 'settled'))
+                            instruction.beneficiary_ref, 'settled' if settled else 'failed'))
         if lose_response:
             raise TimeoutError('simulated_lost_response_after_commit')
         return DispatchResult(ref, 'accepted')

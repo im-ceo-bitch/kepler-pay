@@ -255,3 +255,18 @@ def test_v9_local_readiness_fails_closed_without_db(client):
     assert c.get('/health/live').status_code==200
     response=c.get('/health/ready');assert response.status_code==503 and response.json()=={'error':'not_ready'}
     assert response.headers['cache-control']=='no-store'
+
+
+def test_v13_partner_route_role_isolation(oidc,svc):
+    cfg,_=oidc;scfg,sec,now=svc
+    key=json.loads(scfg);key[0]['roles']=['merchant_partner'];partner_cfg=json.dumps(key)
+    path='/v3/partner/orders/create';body=b'{"merchant_account":"11111111-1111-4111-8111-111111111111","order_id":"order-1","amount":10}'
+    with patch('spyderpay_core.postgres.api_v3.PostgresNonceStore',Nonces),patch('spyderpay_core.postgres.merchant_partner.PartnerOrders.create',return_value={'sandbox':True}) as create:
+        with TestClient(create_app(FakeProcessor(),partner_cfg,cfg)) as c:
+            assert c.post(path,content=body,headers=headers(sec,now,path,body)).status_code==200
+            assert create.call_args.args[0].roles==frozenset({'merchant_partner'})
+            other='/v3/invoices/11111111-1111-4111-8111-111111111111/refund'
+            assert c.post(other,content=b'{}',headers=headers(sec,now,other)).status_code==403
+            assert c.post(path,content=body,headers=headers(sec,now,path,body,idem='partner-order:reserved')).status_code==422
+        with TestClient(create_app(FakeProcessor(),scfg,cfg)) as c:
+            assert c.post(path,content=body,headers=headers(sec,now,path,body)).status_code==403

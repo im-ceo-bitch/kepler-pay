@@ -410,14 +410,14 @@ def bank_actor(role,subject=None,tenant='tenant-alpha'):
     return Principal('key-'+role,tenant,subject or role+'-actor',frozenset({role}))
 bo=bank_actor('bank_ops');br=bank_actor('bank_review');bc=bank_actor('bank_callback');bs=bank_actor('bank_statement');risk=bank_actor('risk_ops')
 
-def bank_setup(engine,direction='withdrawal',amount=20000):
+def bank_setup(engine,direction='withdrawal',amount=20000,beneficiary='beneficiary-001'):
     a,b,_=create(engine);bank=Banking(engine)
     bank.risk(risk,a,'approved','risk-review-001','bank-risk-000001')
     compliance=Compliance(engine)
     r=compliance.record(bank_actor('compliance_maker'),a,'verified','clear','standard','kyc-ref-001','kyc-record-0001')
     compliance.decide(bank_actor('compliance_review'),r['id'],'approved','kyc-decide-0001')
-    Consent(engine).attest(bank_actor('bank_consent'),a,'sandbox-bank',direction,amount,'beneficiary-001','consent-000001','c'*64,'consent-attest-0001')
-    i=bank.create(bo,a,direction,'sandbox-bank',amount,'beneficiary-001','consent-000001','bank-create-0001')
+    Consent(engine).attest(bank_actor('bank_consent'),a,'sandbox-bank',direction,amount,beneficiary,'consent-000001','c'*64,'consent-attest-0001')
+    i=bank.create(bo,a,direction,'sandbox-bank',amount,beneficiary,'consent-000001','bank-create-0001')
     return bank,a,b,i
 
 def submit_bank(bank,i):
@@ -754,33 +754,51 @@ def test_v7_pos_preview_bound_to_invoice(engine):
     ('withdrawal',False,False,80000),('withdrawal',False,True,80000),
     ('withdrawal',True,True,100000),('deposit',False,False,120000),
     ('deposit',True,False,100000)])
-def test_v71_partner_roundtrip(engine,tmp_path,direction,fail,lose_response,expected_balance):
+@pytest.mark.parametrize('use_gateway',[False,True])
+@pytest.mark.parametrize('virtual',[False,True])
+def test_v71_partner_roundtrip(engine,tmp_path,direction,fail,lose_response,expected_balance,use_gateway,virtual):
     import secrets
     from spyderpay_core.postgres.sandbox_rail import SandboxRail
     from spyderpay_core.postgres.dispatch_worker import DispatchWorker
     from spyderpay_core.postgres.partner_reconciliation import reconcile
-    bank,a,_,i=bank_setup(engine,direction)
+    from spyderpay_core.postgres.virtual_bank import VirtualBank
+    bank,a,_,i=bank_setup(engine,direction,beneficiary='virtual-card-alice' if virtual else 'beneficiary-001')
     bank.review(br,i['id'],'bank-review-0001')
-    class FaultRail(SandboxRail):
+    class FaultRail(VirtualBank if virtual else SandboxRail):
         def submit(self,instruction):
             return self.simulate(instruction,fail=fail,lose_response=lose_response)
     rail=FaultRail(tmp_path/'partner.db','sandbox-bank',secrets.token_bytes(32),environment='test')
-    worker=DispatchWorker(Dispatch(engine),bank_actor('bank_dispatch'),{'sandbox-bank':rail})
+    if use_gateway:
+        from spyderpay_core.postgres.banking_gateway import BankingGateway, Route, Capability
+        gateway=BankingGateway([Route('tenant-alpha','sandbox-bank',rail)])
+        assert gateway.select(bank_actor('bank_ops'),Capability(direction),20000)=='sandbox-bank'
+        worker=DispatchWorker(Dispatch(engine),bank_actor('bank_dispatch'),gateway=gateway)
+    else:
+        worker=DispatchWorker(Dispatch(engine),bank_actor('bank_dispatch'),{'sandbox-bank':rail})
     result=worker.execute(i['id'])
     assert result['outcome']==('unknown' if lose_response else 'accepted')
     with pytest.raises(PaymentError):worker.execute(i['id'])
     assert worker.recover(i['id'])['observation']=='accepted'
     i=bank.get(br,i['id']);raw,headers=rail.callback(i['provider_ref']);ev=rail.verify_callback(raw,headers)
     ev['provider_id']=ev.pop('provider')
-    callback=bank.evidence(bc,'callback',idem='bank-callback-0001',**ev)
     b=rail.statement_batch();cl=Clearing(engine)
-    data=cl.ingest(bs,b['provider'],b['batch_ref'],b['opening'],b['closing'],b['credits'],b['debits'],b['rows'],'bank-statement-001')
+    if use_gateway:
+        callback=gateway.callback_ingress(engine,bc,'sandbox-bank').ingest(raw,headers)
+        imported=gateway.statement_ingress(engine,bs,'sandbox-bank').ingest_next()
+        assert imported['imported'] and imported['review_required']
+        data=imported['result']
+    else:
+        callback=bank.evidence(bc,'callback',idem='bank-callback-0001',**ev)
+        data=cl.ingest(bs,b['provider'],b['batch_ref'],b['opening'],b['closing'],b['credits'],b['debits'],b['rows'],'bank-statement-001')
     cl.approve(bank_actor('clearing_review'),data['batch']['id'],data['batch']['digest'],'statement-approve-001')
     result=bank.settle(br,i['id'],callback['id'],data['evidence'][0]['id'],'bank-settle-0001')
     assert result['state']==('failed' if fail else 'settled')
     assert engine.account(alice,a)['balance']==expected_balance and engine.reconcile(ops)['ok']
     report=reconcile('sandbox-bank',0,[b],[{k:result[k] for k in ('provider_ref','direction','amount','beneficiary_ref','state')}])
     assert report['balanced']
+    if virtual:
+        assert rail.account('virtual-alice')['balance']==3_500_000+(0 if fail else 20_000 if direction=='withdrawal' else -20_000)
+        assert rail.audit()['events']==1
 
 # v8: amount refunds with atomic fee rounding and remaining balance.
 from spyderpay_core.postgres.refunds import refund_amount
@@ -1087,3 +1105,62 @@ def test_v12_transfer_cancel_race_no_false_cancel(engine):
     else:
         assert r['state']=='committed' and r['journal_id']==posted['journal_id'] and engine.account(alice,a)['balance']==98800
     assert engine.reconcile(ops)['ok']
+
+
+def test_v13_partner_order_idempotency_and_scope(engine):
+    from spyderpay_core.postgres.merchant_partner import PartnerOrders
+    from dataclasses import replace
+    a,b,m=create(engine)
+    p=Principal('partner-key','tenant-alpha','coffee',frozenset({'merchant_partner'}))
+    orders=PartnerOrders(engine)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results=list(pool.map(lambda _:orders.create(p,m,'order-001',1000,15),range(4)))
+    assert len({r['invoice_id'] for r in results})==1
+    iid=results[0]['invoice_id']
+    assert orders.status(replace(p,key_id='rotated-key'),m,'order-001')['invoice_id']==iid
+    with pytest.raises(PaymentError,match='idempotency_conflict'):orders.create(p,m,'order-001',2000,15)
+    with pytest.raises(PaymentError):orders.status(replace(p,tenant_id='tenant-other'),m,'order-001')
+    with pytest.raises(PaymentError):orders.status(replace(p,subject='other-merchant'),m,'order-001')
+    engine.pay_invoice(alice,iid,a,'pay-partner-order-001')
+    result=orders.status(p,m,'order-001')
+    assert result['state']=='paid' and 'payer_account' not in result
+    assert engine.reconcile(ops)['ok']
+
+@pytest.mark.parametrize('direction,expected_wallet,expected_card',[('deposit',125000,3475000),('withdrawal',75000,3525000)])
+def test_v17_card_funding_consent_to_bank_settlement(engine,tmp_path,direction,expected_wallet,expected_card):
+    import secrets
+    from types import SimpleNamespace
+    from spyderpay_core.sandbox.bank_cards import BankCards
+    from spyderpay_core.sandbox.money_movement import MoneyMovement
+    from spyderpay_core.sandbox.funding_requests import FundingRequests
+    from spyderpay_core.postgres.virtual_bank import VirtualBank
+    from spyderpay_core.postgres.banking_gateway import BankingGateway,Route
+    from spyderpay_core.postgres.dispatch_worker import DispatchWorker
+    from spyderpay_core.postgres.partner_reconciliation import reconcile
+    a,b,_=create(engine)
+    bank=Banking(engine); bank.risk(bank_actor('risk_ops'),a,'approved','risk-v17','risk-v17-00001')
+    compliance=Compliance(engine)
+    r=compliance.record(bank_actor('compliance_maker'),a,'verified','clear','standard','kyc-ref-v17','kyc-record-v17')
+    compliance.decide(bank_actor('compliance_review'),r['id'],'approved','kyc-decide-v17')
+    cards=BankCards(tmp_path/'cards.db',secrets.token_bytes(32),environment='sandbox')
+    rail=VirtualBank(tmp_path/'bank.db','sandbox-bank',secrets.token_bytes(32),environment='sandbox')
+    p=Principal('test','tenant-alpha','alice',frozenset({'customer'}),SimpleNamespace(issuer='https://id.test',subject='alice',sid='session'))
+    cards.provision('virtual-card-alice',p.tenant_id,p.subject)
+    def ref():return str(uuid.uuid4())
+    ch=cards.begin(p,ref(),fixture='virtual-card-alice');cid=cards.confirm(p,ch['challenge_id'],cards.issuer_code(ch['challenge_id']))['card_id']
+    f=FundingRequests(MoneyMovement(cards,rail));q=f.prepare(p,ref(),cid,a,direction,25000)
+    ch=cards.begin(p,ref(),card_id=cid,amount=25000,operation_ref=q['id']);cards.confirm(p,ch['challenge_id'],cards.issuer_code(ch['challenge_id']))
+    assert f.confirm(p,q['id'],ch['challenge_id'])['state']=='confirmed'
+    assert engine.account(alice,a)['balance']==100000 and rail.account('virtual-alice')['balance']==3500000
+    consent_actor=bank_actor('bank_consent');c=f.attest(engine,consent_actor,q['id']);assert f.attest(engine,consent_actor,q['id'])==c
+    gateway=BankingGateway([Route('tenant-alpha','sandbox-bank',rail)])
+    i=gateway.create_intent(engine,bo,a,direction,rail.provider,25000,'virtual-card-alice',c['consent_ref'],'bank-create-v17')
+    bank.review(br,i['id'],'bank-review-v17')
+    worker=DispatchWorker(Dispatch(engine),bank_actor('bank_dispatch'),gateway=gateway)
+    assert worker.execute(i['id'])['outcome']=='accepted'
+    i=bank.get(br,i['id']);raw,headers=rail.callback(i['provider_ref']);callback=gateway.callback_ingress(engine,bc,rail.provider).ingest(raw,headers)
+    data=gateway.statement_ingress(engine,bs,rail.provider).ingest_next()['result'];cl=Clearing(engine)
+    cl.approve(bank_actor('clearing_review'),data['batch']['id'],data['batch']['digest'],'statement-review-v17')
+    result=bank.settle(br,i['id'],callback['id'],data['evidence'][0]['id'],'bank-settle-v17')
+    assert result['state']=='settled' and engine.account(alice,a)['balance']==expected_wallet and rail.account('virtual-alice')['balance']==expected_card
+    assert engine.reconcile(ops)['ok'] and reconcile(rail.provider,0,[rail.statement_batch()],[{k:result[k] for k in ('provider_ref','direction','amount','beneficiary_ref','state')}])['balanced']

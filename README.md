@@ -1,4 +1,4 @@
-# SpyderPay Core 0.12.0 — pre-license / cumulative blocks 1–3
+# SpyderPay Core 0.23.0 — pre-license / cumulative blocks 1–10
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v012.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v023.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -54,3 +54,60 @@ Migration and DB privilege scripts must be run by a separate owner/admin.
 ## Wallet integration v0.12
 - `docs/RELEASE_V12_RU.md`: owner-scoped activity, payment/transfer recovery, mobile API contract and acceptance gates.
 - The matching Wallet update is installed separately in kepler-spider. No real-money activation.
+
+## Partner integration v0.13
+- `docs/RELEASE_V13_RU.md`: scope, integration contract and external gates.
+- `integrations/merchant-sdk/partner.mjs`: private mTLS/HMAC order SDK.
+- `spyderpay_core/postgres/http_sandbox_rail.py`: sandbox reference transport; not an actual bank protocol.
+
+## Foundation 01 — Universal Banking Protocol v0.14
+- `docs/RELEASE_V14_RU.md`: routing policy, deployment contract and limitations.
+- `spyderpay_core/postgres/banking_gateway.py`: sandbox-only tenant/provider registry, capability selection, pinned dispatch/recovery and evidence ingress.
+- New workers use `DispatchWorker(..., gateway=...)`; existing mapping remains compatible. No live Payme adapter or UI in this release.
+
+## Foundation 02 — Sandbox Infrastructure v0.15
+- `docs/RELEASE_V15_RU.md`: virtual bank fixtures, acceptance and external limitations.
+- `python -m tools.virtual_bank_lab`: isolated offline bank-side acceptance.
+- `python -m tools.payme_sandbox_probe --external-sandbox create`: opt-in public Payme test checkout probe; never ledger evidence. No real cards. External acceptance unverified.
+
+## Foundation 03 — Card Management v0.16
+- `docs/RELEASE_V16_RU.md`: synthetic card linking, OTP, primary/revoke, simulated 3DS; no payment authority.
+- `python -m tools.bank_card_lab demo`: local offline card acceptance.
+- Optional private `/v3/cards/bank` routes and matching Swift SDK, disabled by default. No real card data or SMS; never enable on a hardened runtime.
+
+## Foundation 04 — Money Movement v0.17
+- `docs/RELEASE_V17_RU.md`: synthetic P2P, bank funding consent, integration and acceptance gates.
+- `python -m tools.money_movement_lab`: offline fixture transfer and funding confirmation (not PostgreSQL settlement).
+- Private `/v3/sandbox/movement` routes, disabled by default; no real-money activation.
+
+## Foundation 05 — Payment Engine v0.18
+- `docs/RELEASE_V18_RU.md`: virtual card checkout, merchant balance, partial/full refunds and non-fiscal receipts; existing PG wallet/QR unchanged.
+- `python -m tools.payment_lab`: offline card payment and refund reconciliation.
+- Private `/v3/sandbox/payments` routes are opt-in, require existing movement sandbox, disabled in hardened runtime. Swift SDK updated. No production or public Checkout.
+
+## Block 06 — Autopay Engine (0.19.0)
+- Fixed-price recurring consent, local execution, bounded retries, shared card payment limits and balance replay. Disabled by default.
+- `docs/RELEASE_V19_RU.md`: contracts, private worker, limitations.
+- `python -m tools.autopay_lab`: controlled-clock virtual bank acceptance.
+
+## Block 07 — Services Infrastructure (0.20.0)
+- `docs/RELEASE_V20_RU.md`: synthetic service catalogue, billing, debt, templates and recurring payments.
+- `python -m tools.services_lab`: isolated local payment and debt reconciliation.
+
+## Block 08 — Business & Partners (0.21.0)
+- `docs/RELEASE_V21_RU.md`: business profile, stores, desks, scoped partner grants, test checkout preview and signed event feed.
+- `python -m tools.business_lab`: offline partner order, card payment, partial refund and report.
+- `SPYDERPAY_BUSINESS_SANDBOX=yes` enables private test-only routes; disabled in hardened mode. The existing ledger and merchant API remain separate. No outbound webhooks, production settlement or real money.
+
+## Block 09 — Security & Compliance (0.22.0)
+
+Private virtual-bank cross-channel risk limits, persistent outgoing card freeze,
+local emergency stop, HMAC decision journal and operator CLI. See
+`docs/RELEASE_V22_RU.md`. No production compliance certification.
+
+## Block 10 — Production Readiness (0.23.0)
+- `docs/RELEASE_V23_RU.md`: sandbox acceptance and explicit commercial blockers.
+- `python -m tools.foundation_lab`: isolated offline financial flow, concurrent retry and authenticated restore tests.
+- `python -m tools.sandbox_recovery --help`: offline dual SQLite snapshot and isolated drill; never an active restore.
+- `infrastructure/systemd/spyderpay-sandbox-autopay.{service,timer}`: optional private single-node scheduler, not installed automatically.
+- `infrastructure/operations/sandbox-readiness-v23.md`: operator instructions and boundaries.

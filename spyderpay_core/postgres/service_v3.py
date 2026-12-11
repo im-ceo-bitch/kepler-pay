@@ -17,7 +17,7 @@ class Credential:
     not_after: int
 
 
-V3_ROLES={'ops','monitor','bank_ops','bank_review','bank_callback','bank_statement','risk_ops','compliance_maker','compliance_review','clearing_review','bank_consent','bank_dispatch','fee_maker','fee_review','dispute_maker','dispute_review','dispute_execute'}
+V3_ROLES={'merchant_partner','ops','monitor','bank_ops','bank_review','bank_callback','bank_statement','risk_ops','compliance_maker','compliance_review','clearing_review','bank_consent','bank_dispatch','fee_maker','fee_review','dispute_maker','dispute_review','dispute_execute'}
 
 def load_credentials(raw: str) -> dict:
     items=json.loads(raw)

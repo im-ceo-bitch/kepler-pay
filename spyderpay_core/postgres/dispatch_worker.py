@@ -6,6 +6,8 @@ transport retries. Lost responses are handled by lookup, not submit.
 from .rail_contract import RailInstruction, DispatchResult
 from .store import _id
 from .dispatch import Dispatch
+from .banking_gateway import BankingGateway
+from .banking import authorize_role
 from spyderpay_core.ledger import PaymentError
 
 
@@ -17,10 +19,18 @@ def normalize_result(result, request_ref):
 
 
 class DispatchWorker:
-    def __init__(self, dispatch:Dispatch, principal, rails):
+    def __init__(self, dispatch:Dispatch, principal, rails=None, *, gateway=None):
         self.dispatch=dispatch
         self.principal=principal
-        self.rails=dict(rails)
+        if gateway is not None:
+            if rails is not None or not isinstance(gateway, BankingGateway):
+                raise ValueError('choose_one_gateway_or_legacy_mapping')
+            authorize_role(principal, 'bank_dispatch')
+        elif rails is None:
+            raise ValueError('gateway_or_legacy_mapping_required')
+        self.gateway=gateway
+        # Legacy mapping remains for existing single-tenant deployments/tests.
+        self.rails=dict(rails or {})
 
     def execute(self,iid):
         iid=_id(iid)
@@ -31,7 +41,8 @@ class DispatchWorker:
         ref=instruction.idempotency_reference
         if instruction.intent_id!=iid or claim['request_ref']!=ref or claim['instruction_digest']!=instruction.digest:
             raise PaymentError('dispatch_instruction_mismatch',409)
-        adapter=self.rails.get(instruction.provider)
+        adapter=(self.gateway.dispatch_adapter(self.principal,instruction) if self.gateway is not None
+                 else self.rails.get(instruction.provider))
         if adapter is None:
             outcome='not_dispatched'
         else:
@@ -53,7 +64,8 @@ class DispatchWorker:
             raise PaymentError('dispatch_recovery_forbidden',409)
         # Caller gets only a status observation, never a ledger posting or
         # another permission to submit. The independent evidence flow settles.
-        adapter=self.rails.get(status['provider'])
+        adapter=(self.gateway.recovery_adapter(self.principal,status['provider']) if self.gateway is not None
+                 else self.rails.get(status['provider']))
         if adapter is None:
             return {'action':'manual_review','reference':status['request_ref']}
         try:

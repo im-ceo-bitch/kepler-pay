@@ -132,7 +132,7 @@ class IdentityRateLimit:
             if row['hits']>90:raise PaymentError('rate_limited',429)
 
 
-def create_app(processor: PgProcessor, service_config: str, oidc_config: str, *, allow_sandbox_credit=False, pos_config=None, provider_config=None):
+def create_app(processor: PgProcessor, service_config: str, oidc_config: str, *, allow_sandbox_credit=False, pos_config=None, provider_config=None, bank_card_store=None, movement_store=None, payment_sandbox=False, autopay_sandbox=False, services_sandbox=False, business_sandbox=False):
     credentials=load_credentials(service_config)
     verifier=OIDCVerifier(oidc_config)
     nonces=PostgresNonceStore(processor)
@@ -204,9 +204,17 @@ def create_app(processor: PgProcessor, service_config: str, oidc_config: str, *,
                     if not isinstance(parsed,dict):raise ValueError('object_required')
                 except (ValueError,UnicodeError,RecursionError):raise PaymentError('invalid_json',400) from None
             request._body=body
+            if business_sandbox and request.method=='GET' and re.fullmatch(r'/v3/sandbox/checkout/[0-9a-f]{64}',target):
+                return _headers(await call_next(request),rid)
             request.state.principal=await run_in_threadpool(authenticate,request,target,body)
             if request.state.principal.roles==frozenset({'monitor'}) and not (request.method=='GET' and target in ('/v3/ops/health','/v3/ops/ready')):
                 raise PaymentError('monitor_route_forbidden',403)
+            from .merchant_partner import PREFIX, ROLE
+            partner_route = target.startswith('/v3/partner/')
+            if (request.state.principal.roles == ROLE) != partner_route:
+                raise PaymentError('partner_route_forbidden',403)
+            if request.headers.get('idempotency-key','').startswith(PREFIX):
+                raise PaymentError('reserved_idempotency_namespace',422)
             result=await call_next(request)
         except PaymentError as ex:
             result=_response(ex.code,ex.status)
@@ -365,6 +373,8 @@ def create_app(processor: PgProcessor, service_config: str, oidc_config: str, *,
         from .refunds import refund_amount
         return refund_amount(processor,user(request,'merchant'),invoice_id,data.amount,idempotency_key)
 
+    from .merchant_partner import mount_partner_routes
+    mount_partner_routes(app,processor)
     from .bank_api import mount_bank_routes
     mount_bank_routes(app,processor)
     from .compliance_api import mount_compliance_routes
@@ -375,6 +385,30 @@ def create_app(processor: PgProcessor, service_config: str, oidc_config: str, *,
     mount_financial_routes(app,processor)
     from .card_api import mount_card_routes
     mount_card_routes(app,processor,verifier)
+    if bank_card_store is not None:
+        from .bank_card_api import mount_bank_card_routes
+        mount_bank_card_routes(app,processor,verifier,bank_card_store)
+    if movement_store is not None:
+        if bank_card_store is None or movement_store.cards is not bank_card_store:
+            raise ValueError("movement_requires_matching_card_store")
+        from .money_movement_api import mount_movement_routes
+        mount_movement_routes(app,processor,verifier,movement_store)
+    if payment_sandbox:
+        if movement_store is None:raise ValueError("payments_require_movement_sandbox")
+        from .payment_sandbox_api import mount_payment_routes
+        mount_payment_routes(app,processor,verifier,movement_store)
+    if autopay_sandbox:
+        if not payment_sandbox:raise ValueError("autopay_requires_payment_sandbox")
+        from .autopay_sandbox_api import mount_autopay_routes
+        mount_autopay_routes(app,processor,verifier,movement_store)
+    if services_sandbox:
+        if not autopay_sandbox:raise ValueError("services_requires_autopay_sandbox")
+        from .services_sandbox_api import mount_services_routes
+        mount_services_routes(app,processor,verifier,movement_store)
+    if business_sandbox:
+        if not payment_sandbox:raise ValueError("business_requires_payment_sandbox")
+        from .business_sandbox_api import mount_business_routes
+        mount_business_routes(app,processor,verifier,movement_store,credentials)
     from .pos import PosTokens, issue_for_merchant, preview_for_customer
     pos_tokens=PosTokens(pos_config) if pos_config else None
     @app.post('/v3/pos/invoices/{iid}/token')
@@ -401,7 +435,31 @@ def main():
     from .runtime_preflight import check_runtime
     with processor._connect() as conn:
         check_runtime(conn)
-    app=create_app(processor,os.environ['SPYDERPAY_SERVICE_KEYS_JSON'],os.environ['SPYDERPAY_OIDC_JSON'],allow_sandbox_credit=os.getenv('SPYDERPAY_ALLOW_SANDBOX_CREDIT')=='yes',pos_config=os.getenv('SPYDERPAY_POS_KEYS_JSON'),provider_config=os.getenv('SPYDERPAY_COMPLIANCE_PROVIDER_JSON'))
+    bank_card_store=None
+    if os.getenv('SPYDERPAY_CARD_SANDBOX')=='yes':
+        if os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']:
+            raise ValueError('card_sandbox_disabled_in_hardened_runtime')
+        from .bank_card_config import local_store
+        bank_card_store=local_store()
+    movement_store=None
+    if os.getenv('SPYDERPAY_MOVEMENT_SANDBOX')=='yes':
+        if os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']:
+            raise ValueError('movement_disabled_in_hardened_runtime')
+        from .money_movement_config import local_movement
+        movement_store=local_movement(bank_card_store)
+    payment_sandbox=os.getenv('SPYDERPAY_PAYMENT_SANDBOX')=='yes'
+    if payment_sandbox and (os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']):
+        raise ValueError('payments_disabled_in_hardened_runtime')
+    autopay_sandbox=os.getenv('SPYDERPAY_AUTOPAY_SANDBOX')=='yes'
+    if autopay_sandbox and (os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']):
+        raise ValueError('autopay_disabled_in_hardened_runtime')
+    services_sandbox=os.getenv('SPYDERPAY_SERVICES_SANDBOX')=='yes'
+    if services_sandbox and (os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']):
+        raise ValueError('services_disabled_in_hardened_runtime')
+    business_sandbox=os.getenv('SPYDERPAY_BUSINESS_SANDBOX')=='yes'
+    if business_sandbox and (os.getenv('SPYDERPAY_HARDENED')=='yes' or sys.argv[1:]==['--hardened']):
+        raise ValueError('business_disabled_in_hardened_runtime')
+    app=create_app(processor,os.environ['SPYDERPAY_SERVICE_KEYS_JSON'],os.environ['SPYDERPAY_OIDC_JSON'],allow_sandbox_credit=os.getenv('SPYDERPAY_ALLOW_SANDBOX_CREDIT')=='yes',pos_config=os.getenv('SPYDERPAY_POS_KEYS_JSON'),provider_config=os.getenv('SPYDERPAY_COMPLIANCE_PROVIDER_JSON'),bank_card_store=bank_card_store,movement_store=movement_store,payment_sandbox=payment_sandbox,autopay_sandbox=autopay_sandbox,services_sandbox=services_sandbox,business_sandbox=business_sandbox)
     import logging
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(name)s %(message)s')
     import uvicorn

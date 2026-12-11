@@ -26,7 +26,7 @@ def run(label,argv,env):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--disposable-postgres',action='store_true',help='I explicitly confirm a dedicated disposable test database and server');a=p.parse_args()
     env={**os.environ,'SPYDERPAY_ENV':'test'};py=sys.executable
-    results=[run('unit',[py,'-m','pytest','-q','tests','--ignore=tests/postgres'],env),run('protected_release_gates',[py,'-m','unittest','discover','-s','scripts/security_gate','-v'],env),run('merchant_sdk',['node','--test','integrations/merchant-sdk/merchant.test.mjs'],env),run('wallet_swift_sdk',['swift','test','--package-path','integrations/wallet-ios'],env),run('nginx_mtls',[py,'tools/edge_acceptance.py'],env),run('static_security',[py,'-m','bandit','-q','-r','spyderpay_core'],env),run('dependency_audit',[py,'-m','pip_audit','--local'],env)]
+    results=[run('unit',[py,'-m','pytest','-q','tests','--ignore=tests/postgres'],env),run('protected_release_gates',[py,'-m','unittest','discover','-s','scripts/security_gate','-v'],env),run('merchant_sdk',['node','--test','integrations/merchant-sdk/merchant.test.mjs','integrations/merchant-sdk/partner.test.mjs'],env),run('foundation_sandbox_lab',[py,'-m','tools.foundation_lab'],env),run('wallet_swift_sdk',['swift','test','--package-path','integrations/wallet-ios'],env),run('nginx_mtls',[py,'tools/edge_acceptance.py'],env),run('static_security',[py,'-m','bandit','-q','-r','spyderpay_core'],env),run('dependency_audit',[py,'-m','pip_audit','--local'],env)]
     if a.disposable_postgres:
         try:
             from psycopg.conninfo import conninfo_to_dict
@@ -44,7 +44,7 @@ def main():
                     if sum(int(s.attrib.get('tests',0)) for s in suites)<90 or any(int(s.attrib.get('skipped',0)) for s in suites):r['status']='incomplete'
                 results.append(r)
     else:results.append({'check':'postgres','status':'not_run'})
-    external=['real_IdP_MFA','managed_KMS_HSM_and_rotation','hardware_card_and_mobile_POS','target_load_failover_PITR','WAF_DDoS_SIEM_deployment','independent_security_assessment','bank_and_AML_partner_certification','regulatory_approval']
+    external=['real_IdP_MFA','managed_KMS_HSM_and_rotation','hardware_card_and_mobile_POS','target_load_failover_PITR','WAF_DDoS_SIEM_deployment','independent_security_assessment','bank_and_AML_partner_certification','external_Payme_sandbox','deployed_autopay_worker','coordinated_postgres_and_sandbox_recovery','regulatory_approval']
     ok=all(x['status']=='passed' for x in results)
     print(json.dumps({'version':VERSION,'automated_checks':results,'automated_checks_passed':ok,'external_acceptance_required':external,'real_money_enabled':False,'commercial_production_approved':False},sort_keys=True,indent=2))
     raise SystemExit(0 if ok else 2)
