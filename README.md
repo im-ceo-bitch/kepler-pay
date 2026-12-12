@@ -1,4 +1,4 @@
-# SpyderPay Core 0.43.0-r1 — Rust CI repair candidate
+# SpyderPay Core 0.48.0 — Native P2P sandbox candidate
 
 Private payment core with immutable double-entry ledger, signed v3 service API,
 OIDC transaction authorization, sandbox banking, compliance review, consent and
@@ -7,7 +7,7 @@ No live money, bank connections, production activation or security certification
 
 ## Installation
 Existing permanent `.github/workflows/spyderpay-unpack.yml` remains unchanged.
-Upload only `spyderpay-core-update-v043-r1.zip` to the repository root. The workflow
+Upload only `spyderpay-core-update-v048.zip` to the repository root. The workflow
 selects the newest cumulative ZIP, installs dependencies and runs required tests
 before applying the archive. Workflows cannot be modified by an update ZIP.
 
@@ -229,3 +229,18 @@ See `docs/RELEASE_V43_R1_RU.md`. Candidate Cargo.lock from GitHub run 1319274067
 ### 0.44.0 — Native Customer Recovery
 
 Четыре дополнительных маршрута v3 для истории, чеков, разрешения и отмены переводов в изолированном Rust runtime. См. [RELEASE_V44_RU.md](docs/RELEASE_V44_RU.md). Полный переход runtime не разрешён.
+
+### 0.45.0 — Native Identity & Transaction Authorization (synthetic)
+
+Native account transfers now require a transaction-bound approval in the disposable runtime. A trusted operator issues a single-use, random proof out of band; the same customer session must confirm it before execution. This is **not** production MFA or OIDC. Existing v3 mutations stay closed. See `docs/RELEASE_V45_RU.md` for protocol and limitations.
+
+### 0.46.0 — Complete Financial API (synthetic candidate)
+
+25 additional v3 method/path candidates expose customer reads, non-debit preparations, and restrictive metadata updates on the existing native sandbox. See [release notes](docs/RELEASE_V46_RU.md). No new debit/approval/resume route or production MFA is enabled. Python remains authoritative. The existing CI scenario now checks preparation/cancellation without ledger postings; actual locked Rust and PostgreSQL acceptance remain required.
+
+### 0.47.0 — Native Runtime
+Independent Rust-only sandbox service and opt-in metadata maintenance. See `docs/RELEASE_V47_RU.md`. No production cutover or automatic debit authority.
+
+### 0.48.0 — Native P2P
+
+See `docs/RELEASE_V48_RU.md`. Native-only synthetic card authorization and settlement; v3 monetary execution remains blocked.

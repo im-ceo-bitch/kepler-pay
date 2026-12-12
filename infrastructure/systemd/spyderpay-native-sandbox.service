@@ -1,0 +1,44 @@
+[Unit]
+Description=SpyderPay Rust native synthetic sandbox (not production)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=spyderpay-native
+Group=spyderpay-native
+EnvironmentFile=/etc/spyderpay/native-sandbox.env
+ExecStart=/opt/spyderpay-native/bin/spyderpay-api
+# Never restart automatically after a financial integrity failure.
+Restart=no
+TimeoutStopSec=90
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+TasksMax=128
+MemoryMax=768M
+LimitNOFILE=4096
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

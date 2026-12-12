@@ -106,14 +106,18 @@ impl NativeBank {
     }
     async fn tx(&self) -> ResultB<(Transaction<'_, Postgres>, i64)> {
         let mut tx = self.ledger.begin(false).await?;
+        let now = self.prepare_tx(&mut tx).await?;
+        Ok((tx, now))
+    }
+    async fn prepare_tx(&self, tx: &mut Transaction<'_, Postgres>) -> ResultB<i64> {
         // Serializes the small fixture contour, including issue/confirm/revoke
         // and settlement. Account locks remain sorted for ledger concurrency.
         sqlx::query("SELECT pg_advisory_xact_lock(7350380301::bigint)")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let stored: String =
             sqlx::query_scalar("SELECT key_check FROM sp_native_bank_guard WHERE singleton")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         let expected = format!("{:x}", Sha256::digest(mac(&self.key, b"native-bank-v1")));
         if stored != expected {
@@ -121,11 +125,11 @@ impl NativeBank {
         }
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-        sqlx::query("UPDATE sp_native_bank_challenges SET state='expired' WHERE state='pending' AND expires<=$1").bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE sp_native_bank_ops SET state='expired',finalized=$1,reason='quote_expired' WHERE state='pending' AND expires<=$1").bind(now).execute(&mut *tx).await?;
-        Ok((tx, now))
+        sqlx::query("UPDATE sp_native_bank_challenges SET state='expired' WHERE state='pending' AND expires<=$1").bind(now).execute(&mut **tx).await?;
+        sqlx::query("UPDATE sp_native_bank_ops SET state='expired',finalized=$1,reason='quote_expired' WHERE state='pending' AND expires<=$1").bind(now).execute(&mut **tx).await?;
+        Ok(now)
     }
     async fn done(tx: Transaction<'_, Postgres>, value: Value) -> ResultB<Value> {
         tx.commit().await.map_err(|_| Error::CommitUnknown)?;
@@ -282,12 +286,26 @@ impl NativeBank {
         tx.rollback().await?;
         Ok(code)
     }
+    pub(super) async fn runtime_p2p_code(&self, id: &str, source: &str, target: &str, total: i64) -> ResultB<String> {
+        if !matches!(self.ledger.database, Database::NativeRuntime) || total <= 0 {
+            return Err(BankError::Forbidden);
+        }
+        let (mut tx, _) = self.tx().await?;
+        let row: Option<String> = sqlx::query_scalar("SELECT to_jsonb(c)::text FROM sp_native_bank_challenges c JOIN sp_native_bank_ops o ON o.id=c.operation_ref JOIN sp_native_security_sessions s ON s.id::text=c.session_id WHERE c.id=$1::text::uuid AND c.purpose='authenticate' AND c.state='pending' AND o.state='pending' AND c.owner_id=o.owner_id AND c.session_id=o.session_id AND c.card_id=o.source_card AND c.amount=o.total AND o.source_card=$2::text::uuid AND o.target_card=$3::text::uuid AND o.total=$4 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()")
+            .bind(identifier(id)?).bind(identifier(source)?).bind(identifier(target)?).bind(total).fetch_optional(&mut *tx).await?;
+        let code = self.code(&decode(row.ok_or(BankError::Forbidden)?)?);
+        tx.rollback().await?;
+        Ok(code)
+    }
     pub async fn confirm(&self, scope: &BankScope, id: &str, code: &str) -> ResultB<Value> {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Err(BankError::Invalid);
         }
         let (mut tx, now) = self.tx().await?;
         let row = Self::challenge(&mut tx, scope, id).await?;
+        if matches!(self.ledger.database, Database::NativeRuntime) && row["purpose"] != "authenticate" {
+            return Err(BankError::Forbidden);
+        }
         if row["state"] != "pending" {
             return Self::done(tx, public_challenge(&row)).await;
         }
@@ -432,8 +450,27 @@ impl NativeBank {
         Self::done(tx, public_op(&row)).await
     }
     pub async fn execute(&self, scope: &BankScope, id: &str, challenge: &str) -> ResultB<Value> {
+        // The unified runtime must authenticate in the same transaction.
+        if matches!(self.ledger.database, Database::NativeRuntime) {
+            return Err(BankError::Forbidden);
+        }
+        let (tx, now) = self.tx().await?;
+        self.execute_in(tx, now, scope, id, challenge, false).await
+    }
+    pub(super) async fn execute_runtime(&self, token: &str, id: &str, challenge: &str) -> ResultB<Value> {
+        if !matches!(self.ledger.database, Database::NativeRuntime) {
+            return Err(BankError::Forbidden);
+        }
+        let mut tx = self.ledger.begin(false).await?;
+        let (session, role) = super::security::NativeSecurity::authenticate(&mut tx, token).await?;
+        let scope = BankScope::fixture(role.customer()?, &session)?;
+        let now = self.prepare_tx(&mut tx).await?;
+        // Recheck expiry after waiting for the bank lock.
+        super::security::NativeSecurity::authenticate(&mut tx, token).await?;
+        self.execute_in(tx, now, &scope, id, challenge, true).await
+    }
+    async fn execute_in(&self, mut tx: Transaction<'_, Postgres>, now: i64, scope: &BankScope, id: &str, challenge: &str, compliance: bool) -> ResultB<Value> {
         identifier(challenge)?;
-        let (mut tx, now) = self.tx().await?;
         let row = Self::operation(&mut tx, scope, id).await?;
         if row["state"] != "pending" {
             if !row["challenge"].is_null() && row["challenge"] != challenge {
@@ -496,6 +533,9 @@ impl NativeBank {
         let (fee, total) = terms(num(&row, "amount")?)?;
         if num(&row, "fee")? != fee || num(&row, "total")? != total {
             return Err(Error::Corrupt.into());
+        }
+        if compliance {
+            super::security::enforce_transfer(&mut tx, a, b, total).await?;
         }
         let within:bool=sqlx::query_scalar("SELECT COALESCE(sum(total),0)+$2::bigint <= $3::bigint FROM sp_native_bank_ops WHERE source_card IN (SELECT id FROM sp_native_bank_cards WHERE fixture=$1) AND state='settled' AND finalized>$4").bind(val(&src,"fixture")?).bind(total).bind(DAILY_P2P).bind(now-86400).fetch_one(&mut *tx).await?;
         let (state, reason, journal) = if !within {

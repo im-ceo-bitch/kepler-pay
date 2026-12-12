@@ -23,12 +23,14 @@ def test_v3_approval_is_not_bypassed():
     assert not re.search(r'\.route\(\s*"/v3/transfers"', api)
     assert 'rust_v3_parity_incomplete' in api and 'cutover_allowed":false' in api
     assert 'run_due' not in api and 'reserve_movement' not in api and 'issue_customer' not in api
-    assert inventory(ROOT)['rust_matching_v3_routes'] == 5
+    assert inventory(ROOT)['rust_matching_v3_routes'] == 30
 
 
 def test_money_path_and_account_directory_are_session_scoped():
     runtime = (RUST/'crates/storage/src/native_ledger/service_runtime.rs').read_text()
-    assert re.search(r'self\.security\s*\.transfer\(token,\s*source,\s*target,\s*amount,\s*key\)', runtime)
+    authorization = (RUST/'crates/storage/src/native_ledger/authorization.rs').read_text()
+    assert 'NativeLedger::transfer_in(tx, customer, &source, &target, amount, key, true)' in authorization
+    assert 'NativeSecurity::authenticate(&mut tx, token)' in authorization
     assert re.search(r'NativeSecurity::authenticate\(&mut tx,\s*token\)', runtime)
     assert 'tenant_id=$1 AND owner_id=$2' in runtime
     main = (RUST/'crates/api/src/main.rs').read_text()

@@ -114,6 +114,15 @@ impl NativePayment {
         sqlx::query("UPDATE sp_native_pay_intents SET state='completed',reason='term_ended' WHERE state IN ('active','paused') AND ends<$1").bind(now).execute(&mut **tx).await?;
         Ok(())
     }
+    /// Metadata-only runtime maintenance, using the existing bank transaction
+    /// and advisory lock. Never authorize, resume, or execute a payment.
+    pub(in crate::native_ledger) async fn expire_runtime_metadata(&self) -> ResultB<Value> {
+        let (mut tx, now) = self.bank.tx().await?;
+        Self::expire(&mut tx, now).await?;
+        let due: i64 = sqlx::query_scalar("SELECT count(*) FROM sp_native_pay_intents WHERE state='active' AND next_due<=$1")
+            .bind(now).fetch_one(&mut *tx).await?;
+        NativeBank::done(tx, json!({"deferred_due":due,"sandbox":true,"real_money":false})).await
+    }
     /// Trusted merchant fixture, never customer accessible. Recurring offers use the same immutable terms.
     pub async fn create_offer(
         &self,
@@ -194,7 +203,7 @@ impl NativePayment {
         let (mut tx, now) = self.bank.tx().await?;
         Self::expire(&mut tx, now).await?;
         let o = Self::offer(&mut tx, offer).await?;
-        if matches!(self.bank.ledger.database, Database::NativeBusiness) {
+        if matches!(self.bank.ledger.database, Database::NativeBusiness | Database::NativeRuntime) {
             business::check_service_owner(&mut tx, offer, scope.owner()).await?;
         }
         if o["amount"] != expected_amount
@@ -319,7 +328,7 @@ impl NativePayment {
                 ("declined", Some("offer_unavailable"), None)
             } else if !Self::source_active(&mut tx, &v).await? {
                 ("declined", Some("card_revoked"), None)
-            } else if matches!(self.bank.ledger.database, Database::NativeBusiness)
+            } else if matches!(self.bank.ledger.database, Database::NativeBusiness | Database::NativeRuntime)
                 && !business::service_can_pay(&mut tx, &v).await?
             {
                 ("declined", Some("service_debt_changed"), None)
@@ -348,6 +357,61 @@ impl NativePayment {
         }
         let v = Self::intent(&mut tx, id).await?;
         NativeBank::done(tx, exposed(v)).await
+    }
+    /// Customer directory is session-bound, like the underlying payment intents.
+    pub async fn mandates(&self, scope: &BankScope) -> ResultB<Value> {
+        let (mut tx, now) = self.bank.tx().await?;
+        Self::expire(&mut tx, now).await?;
+        let rows: Vec<String> = sqlx::query_scalar("SELECT to_jsonb(i)::text FROM sp_native_pay_intents i WHERE owner_id=$1 AND session_id=$2 AND cadence<>'once' ORDER BY created DESC,id LIMIT 101")
+            .bind(scope.owner()).bind(&scope.session).fetch_all(&mut *tx).await?;
+        let more = rows.len() > 100;
+        let mandates = rows.into_iter().take(100).map(|row| decode(row).map(exposed)).collect::<ResultB<Vec<_>>>()?;
+        NativeBank::done(tx, json!({"mandates":mandates,"has_more":more,"sandbox":true,"real_money":false})).await
+    }
+    pub async fn typed_status(&self, scope: &BankScope, id: &str, recurring: bool) -> ResultB<Value> {
+        let (mut tx, now) = self.bank.tx().await?;
+        Self::expire(&mut tx, now).await?;
+        let v = Self::owned(&mut tx, scope, id).await?;
+        if (v["cadence"] != "once") != recurring {
+            return Err(BankError::Missing);
+        }
+        NativeBank::done(tx, exposed(v)).await
+    }
+    /// Only offer terms, never customer data; service offers remain owner scoped.
+    pub async fn scoped_preview(&self, scope: &BankScope, id: &str, recurring: bool) -> ResultB<Value> {
+        let (mut tx, now) = self.bank.tx().await?;
+        let mut v = Self::offer(&mut tx, id).await?;
+        if (v["cadence"] != "once") != recurring {
+            return Err(BankError::Missing);
+        }
+        if matches!(self.bank.ledger.database, Database::NativeBusiness | Database::NativeRuntime) {
+            business::check_service_owner(&mut tx, id, scope.owner()).await?;
+        }
+        if v["state"] == "open" && num(&v, "expires")? <= now {
+            v["state"] = json!("expired");
+        }
+        NativeBank::done(tx, exposed(v)).await
+    }
+    /// A cancellation or pause may reduce authority but never restore it.
+    pub async fn restrict(&self, scope: &BankScope, id: &str, recurring: bool, pause: bool) -> ResultB<Value> {
+        let (mut tx, now) = self.bank.tx().await?;
+        Self::expire(&mut tx, now).await?;
+        let v = Self::owned(&mut tx, scope, id).await?;
+        if (v["cadence"] != "once") != recurring {
+            return Err(BankError::Missing);
+        }
+        let state = val(&v, "state")?;
+        let (next, reason) = if pause && recurring && matches!(state, "active" | "paused") {
+            ("paused", "user_paused")
+        } else if !pause && (matches!(state, "pending" | "cancelled") || (recurring && matches!(state, "active" | "paused"))) {
+            ("cancelled", "user_cancelled")
+        } else {
+            return Err(BankError::Conflict);
+        };
+        sqlx::query("UPDATE sp_native_pay_intents SET state=$2,reason=$3 WHERE id=$1::text::uuid")
+            .bind(id).bind(next).bind(reason).execute(&mut *tx).await?;
+        let updated = Self::intent(&mut tx, id).await?;
+        NativeBank::done(tx, exposed(updated)).await
     }
     pub async fn status(&self, scope: &BankScope, id: &str) -> ResultB<Value> {
         let (mut tx, now) = self.bank.tx().await?;
@@ -515,7 +579,10 @@ impl NativePayment {
     }
     pub async fn history(&self, scope: &BankScope, id: &str) -> ResultB<Value> {
         let (mut tx, _) = self.bank.tx().await?;
-        Self::owned(&mut tx, scope, id).await?;
+        let v = Self::owned(&mut tx, scope, id).await?;
+        if v["cadence"] == "once" {
+            return Err(BankError::Missing);
+        }
         let rows:Vec<String>=sqlx::query_scalar("SELECT to_jsonb(r)::text FROM sp_native_pay_runs r WHERE intent_id=$1::text::uuid ORDER BY due DESC LIMIT 100").bind(id).fetch_all(&mut *tx).await?;
         let runs: Vec<Value> = rows.into_iter().map(decode).collect::<ResultB<Vec<_>>>()?;
         NativeBank::done(tx, json!({"runs":runs,"sandbox":true,"real_money":false})).await

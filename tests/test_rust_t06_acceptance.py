@@ -14,7 +14,7 @@ def test_inventory_keeps_migration_closed():
     result = inventory(ROOT)
     assert result['python_v3_routes'] > 0
     assert ('POST', '/lab/v1/command') in result['rust_lab_routes']
-    assert result['rust_matching_v3_routes'] == 5
+    assert result['rust_matching_v3_routes'] == 30
     assert len(result['unmatched_v3_routes']) == result['python_v3_routes'] - result['rust_matching_v3_routes']
     assert result['runtime_cutover_allowed'] is False
     assert result['real_money'] is False

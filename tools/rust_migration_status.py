@@ -42,6 +42,9 @@ def inventory(root=ROOT):
     rust_routes = set()
     for path in rust.rglob('src/*.rs'):
         rust_routes.update((verb.upper(), route) for route, verb in re.findall(r'\.route\(\s*"([^"]+)"\s*,\s*(get|post|put|patch|delete)\(', path.read_text()))
+        # Same path can admit both GET and POST in an Axum MethodRouter.
+        for route, chain in re.findall(r'\.route\(\s*"([^"]+)"\s*,\s*((?:get|post|put|patch|delete)\(\w+\)(?:\.(?:get|post|put|patch|delete)\(\w+\))+)', path.read_text()):
+            rust_routes.update((verb.upper(), route) for verb in re.findall(r'(get|post|put|patch|delete)\(', chain))
     missing = sorted(routes - rust_routes)
     def lines(paths):
         return sum(len(p.read_text().splitlines()) for p in paths)

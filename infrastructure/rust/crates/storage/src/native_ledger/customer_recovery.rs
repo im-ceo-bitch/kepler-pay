@@ -2,7 +2,7 @@
 //! Session-scoped synthetic runtime only. No new money movement is authorized.
 use super::{security::NativeSecurity, service_runtime::NativeRuntime, *};
 
-fn wallet_key(key: &str) -> bool {
+pub(super) fn wallet_key(key: &str) -> bool {
     key.strip_prefix("wallet-transfer-")
         .map(|id| canonical_id(id).map(|normalized| normalized == id).unwrap_or(false))
         .unwrap_or(false)

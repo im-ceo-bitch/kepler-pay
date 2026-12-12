@@ -22,6 +22,13 @@ def main(mode):
             for name, old in [('native_business.sql','spyderpay_rust_native_business'),('native_security.sql','spyderpay_rust_native_security')]:
                 c.execute(Path(__file__).with_name(name).read_text().replace(old, DB))
             c.execute('GRANT SELECT ON sp_invoices,sp_amount_refunds TO spyder_rust_native_ledger')
+            c.execute(Path(__file__).with_name('native_authorization.sql').read_text())
+            # Fixed synthetic cards and bill: no payment, PAN or issuer code.
+            for card, fixture, owner in [('00000000-0000-4000-8000-000000000021','alice-uzcard','alice'),('00000000-0000-4000-8000-000000000022','bob-humo','bob')]:
+                c.execute("INSERT INTO sp_native_bank_cards(id,fixture,owner_id,token,primary_card,created) VALUES(%s,%s,%s,%s,true,floor(extract(epoch FROM clock_timestamp()))::bigint)", (card,fixture,owner,'fixture-token-'+owner))
+            c.execute("INSERT INTO sp_native_service_accounts(id,request_id,owner_id,service,created) VALUES('00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000032','alice','electricity',floor(extract(epoch FROM clock_timestamp()))::bigint)")
+            c.execute("INSERT INTO sp_native_service_bills(account_id,request_id,amount,created) VALUES('00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000033',50000,floor(extract(epoch FROM clock_timestamp()))::bigint)")
+            c.execute("INSERT INTO sp_native_pay_offers(id,request_id,amount,cadence,created,expires) SELECT '00000000-0000-4000-8000-000000000041','00000000-0000-4000-8000-000000000042',1000,'daily',now,now+3600 FROM (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now) t")
         # Existing Python records prove recovery of the original v3 schema.
         p = PgProcessor(dsn)
         alice = Principal('runtime-alice', TENANT, 'alice', frozenset({'customer'}))
@@ -33,11 +40,21 @@ def main(mode):
         assert PgProcessor(dsn).reconcile(OPS)['ok']
         with psycopg.connect(dsn) as c:
             balances = {str(a):b for a,b in c.execute('SELECT id,balance FROM sp_accounts WHERE tenant_id=%s',(TENANT,))}
-            assert [balances[a] for a in (A,B,FEE,RESERVE,M)] == [975_000,125_000,0,0,0], balances
-            assert c.execute("SELECT count(*) FROM sp_journals WHERE kind='transfer'").fetchone() == (1,)
+            assert [balances[a] for a in (A,B,FEE,RESERVE,M)] == [964_950,135_000,50,0,0], balances
+            assert c.execute("SELECT count(*) FROM sp_journals WHERE kind='transfer'").fetchone() == (2,)
             assert c.execute('SELECT count(*) FROM sp_journals WHERE NOT sealed').fetchone() == (0,)
             assert c.execute("SELECT count(*) FROM sp_idempotency WHERE result->>'cancelled'='true'").fetchone() == (1,)
-            assert c.execute('SELECT count(*) FROM sp_native_pay_intents').fetchone() == (0,)
+            assert c.execute("SELECT count(*) FROM sp_native_pay_intents WHERE state='cancelled' AND journal_id IS NULL").fetchone() == (2,)
+            assert c.execute('SELECT count(*) FROM sp_native_pay_intents').fetchone() == (2,)
+            assert c.execute("SELECT count(*) FROM sp_native_bank_ops WHERE state='cancelled' AND journal_id IS NULL").fetchone() == (1,)
+            assert c.execute('SELECT count(*) FROM sp_native_bank_ops').fetchone() == (2,)
+            assert c.execute("SELECT count(*) FROM sp_native_bank_ops WHERE state='settled' AND total=10050 AND fee=50 AND journal_id IS NOT NULL").fetchone() == (1,)
+            assert c.execute("SELECT count(*) FROM sp_native_bank_challenges WHERE state='verified' AND attempts=1").fetchone() == (1,)
+            assert c.execute('SELECT count(*) FROM sp_native_pay_runs').fetchone() == (0,)
+            assert c.execute('SELECT count(*) FROM sp_native_pay_refunds').fetchone() == (0,)
+            assert c.execute("SELECT debt,saved FROM sp_native_service_debt WHERE owner_id='alice'").fetchone() == (50000,True)
+            assert c.execute('SELECT count(*) FROM sp_native_transfer_approvals WHERE confirmed_at IS NOT NULL').fetchone() == (2,)
+            assert c.execute('SELECT count(*) FROM sp_native_transfer_approvals WHERE consumed_at IS NOT NULL').fetchone() == (1,)
             assert c.execute('SELECT count(*) FROM sp_native_security_sessions WHERE revoked_at IS NOT NULL').fetchone() == (1,)
     else:
         raise ValueError('seed or verify required')

@@ -47,6 +47,22 @@ async fn run() -> Result<(), &'static str> {
         .map_err(|_| "server_failed")
 }
 
+// systemd sends SIGTERM; Ctrl-C is retained for local execution.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+            }
+            Err(_) => { let _ = tokio::signal::ctrl_c().await; }
+        }
+    }
+    #[cfg(not(unix))]
+    { let _ = tokio::signal::ctrl_c().await; }
+}
+
 async fn native() -> Result<(), &'static str> {
     use spyderpay_api::{lab_api, native_api};
     use spyderpay_storage::native_ledger::{service_runtime::NativeRuntime, TestCustomer};
@@ -76,19 +92,64 @@ async fn native() -> Result<(), &'static str> {
             println!("{token}");
             Ok(())
         }
+        [cmd, approval, source, target, amount, idem] if cmd == "issue-transfer-proof" => {
+            let amount: i64 = amount.parse().map_err(|_| "invalid_amount")?;
+            let proof = runtime.issue_transfer_proof(approval, source, target, amount, idem).await
+                .map_err(|_| "issue_transfer_proof_failed")?;
+            // Deliver only through a trusted local operator channel, not CI logs.
+            println!("{proof}");
+            Ok(())
+        }
+        [cmd, challenge, source, target, total] if cmd == "issue-p2p-code" => {
+            let total: i64 = total.parse().map_err(|_| "invalid_amount")?;
+            let code = runtime.issue_p2p_code(challenge, source, target, total).await
+                .map_err(|_| "issue_p2p_code_failed")?;
+            // Trusted local operator channel only; never send to CI logs.
+            println!("{code}");
+            Ok(())
+        }
         [] => {
-            let listener = TcpListener::bind(address)
-                .await
-                .map_err(|_| "bind_failed")?;
+            let maintenance = match env::var("SPYDERPAY_NATIVE_MAINTENANCE") {
+                Ok(v) if v == "synthetic-only" => true,
+                Ok(v) if v == "off" => false,
+                Err(env::VarError::NotPresent) => false,
+                _ => return Err("invalid_native_maintenance_mode"),
+            };
+            let listener = TcpListener::bind(address).await.map_err(|_| "bind_failed")?;
             let state = native_api::NativeState::new(runtime);
-            eprintln!("Native synthetic-only runtime at {address}; v3 writes disabled");
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let worker = if maintenance {
+                let worker_state = state.clone();
+                let supervisor_state = state.clone();
+                Some(tokio::spawn(async move {
+                    // Also fail closed if the worker panics unexpectedly.
+                    let result = tokio::spawn(async move { worker_state.maintenance_loop(stop_rx).await }).await;
+                    match result {
+                        Ok(Ok(())) => Ok(()),
+                        _ => {
+                            supervisor_state.stop();
+                            eprintln!("Native maintenance stopped; reconciliation required");
+                            Err("native_maintenance_failed")
+                        }
+                    }
+                }))
+            } else { None };
+            eprintln!("Native synthetic-only runtime at {address}; v3 financial execution disabled");
+            let shutdown_tx = stop_tx.clone();
             let result = axum::serve(listener, native_api::router(state.clone()))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    let _ = shutdown_tx.send(true);
                 })
                 .await
                 .map_err(|_| "native_server_failed");
+            let _ = stop_tx.send(true);
+            let worker_result = match worker {
+                Some(task) => task.await.map_err(|_| "native_worker_join_failed").and_then(|r| r),
+                None => Ok(()),
+            };
             state.drain().await?;
+            worker_result?;
             result
         }
         _ => Err("unexpected_native_arguments"),

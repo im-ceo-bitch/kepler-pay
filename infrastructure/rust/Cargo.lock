@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "spyderpay-api"
-version = "0.44.0"
+version = "0.48.0"
 dependencies = [
  "axum",
  "hmac",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "spyderpay-domain"
-version = "0.44.0"
+version = "0.48.0"
 dependencies = [
  "getrandom",
  "hmac",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "spyderpay-storage"
-version = "0.44.0"
+version = "0.48.0"
 dependencies = [
  "getrandom",
  "hmac",

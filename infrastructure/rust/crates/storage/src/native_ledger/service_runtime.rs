@@ -1,5 +1,5 @@
-//! Unified synthetic runtime. No OIDC, external provider, production or MFA.
-//! Only a compliance-checked account transfer may move money over this interface.
+//! Unified synthetic runtime. No OIDC, external provider or production MFA.
+//! Only a compliance-checked, separately authorized account transfer may move money over this interface.
 use super::{
     bank::{payment::business::NativeBusiness, BankError, BankScope},
     security::{FixtureRole, NativeSecurity},
@@ -17,6 +17,24 @@ pub enum View {
     Services,
     ServiceAccounts,
     BankActivity,
+}
+/// Explicit customer-facing subset. No command here can post a ledger debit.
+#[derive(Clone, Copy)]
+pub enum FinancialAction<'a> {
+    BankChallenge(&'a str, bool),
+    BankOperation(&'a str, bool),
+    CardBalance(&'a str),
+    Offer(&'a str, bool),
+    PaymentStatus(&'a str, bool),
+    Receipt(&'a str),
+    Mandates,
+    History(&'a str),
+    Restrict(&'a str, bool, bool),
+    ServiceAccount(&'a str),
+    SaveService(&'a str, bool),
+    PrepareP2p { request: &'a str, source: &'a str, target: &'a str, amount: i64 },
+    PreparePayment { request: &'a str, offer: &'a str, card: &'a str, merchant: &'a str, amount: i64, cadence: &'a str, schedule: Option<(i64, i64, i32)> },
+    ServiceInvoice { id: &'a str, request: &'a str, amount: i64 },
 }
 impl NativeRuntime {
     pub fn local(dsn: &str, key: [u8; 32]) -> Result<Self, BankError> {
@@ -44,7 +62,7 @@ impl NativeRuntime {
         }
         // Validate schema and bank key, not just the TCP connection.
         let mut tx = self.security.ledger.begin(true).await?;
-        let tables:bool=sqlx::query_scalar("SELECT to_regclass('public.sp_native_security_sessions') IS NOT NULL AND to_regclass('public.sp_native_pay_intents') IS NOT NULL AND to_regclass('public.sp_native_service_debt') IS NOT NULL AND to_regclass('public.sp_native_business_events') IS NOT NULL").fetch_one(&mut *tx).await?;
+        let tables:bool=sqlx::query_scalar("SELECT to_regclass('public.sp_native_transfer_approvals') IS NOT NULL AND to_regclass('public.sp_native_security_sessions') IS NOT NULL AND to_regclass('public.sp_native_pay_intents') IS NOT NULL AND to_regclass('public.sp_native_service_debt') IS NOT NULL AND to_regclass('public.sp_native_business_events') IS NOT NULL").fetch_one(&mut *tx).await?;
         tx.rollback().await?;
         if !tables {
             return Err(Error::Config.into());
@@ -58,6 +76,15 @@ impl NativeRuntime {
             )?)
             .await?;
         Ok(())
+    }
+    /// Background metadata maintenance and independent ledger reconciliation.
+    /// Active mandates are reported, never charged by this runtime.
+    pub async fn maintenance(&self) -> Result<Value, BankError> {
+        let report = self.security.ledger.reconcile().await?;
+        if report["ok"] != true {
+            return Err(Error::Corrupt.into());
+        }
+        self.business.payment().expire_runtime_metadata().await
     }
     pub async fn accounts(&self, token: &str) -> Result<Value, Error> {
         let mut tx = self.security.ledger.begin(false).await?;
@@ -93,19 +120,61 @@ impl NativeRuntime {
         value["real_money"] = json!(false);
         Ok(value)
     }
-    pub async fn transfer(
-        &self,
-        token: &str,
-        source: &str,
-        target: &str,
-        amount: i64,
-        key: &str,
-    ) -> Result<Value, Error> {
-        self.security
-            .transfer(token, source, target, amount, key)
-            .await
+    pub async fn financial(&self, token: &str, action: FinancialAction<'_>) -> Result<Value, BankError> {
+        // Serialize revocation with the bounded metadata operation. The inner
+        // bank transaction never posts money on this path.
+        let mut tx = self.security.ledger.begin(false).await?;
+        let (id, role) = NativeSecurity::authenticate(&mut tx, token).await?;
+        let scope = BankScope::fixture(role.customer()?, &id)?;
+        let payment = self.business.payment();
+        let bank = payment.bank();
+        let result = match action {
+            FinancialAction::BankChallenge(id, cancel) => bank.challenge_status(&scope, id, cancel).await,
+            FinancialAction::BankOperation(id, cancel) => bank.operation_status(&scope, id, cancel).await,
+            FinancialAction::CardBalance(id) => bank.balance(&scope, id).await,
+            FinancialAction::Offer(id, recurring) => payment.scoped_preview(&scope, id, recurring).await,
+            FinancialAction::PaymentStatus(id, recurring) => payment.typed_status(&scope, id, recurring).await,
+            FinancialAction::Receipt(id) => payment.receipt(&scope, id).await,
+            FinancialAction::Mandates => payment.mandates(&scope).await,
+            FinancialAction::History(id) => payment.history(&scope, id).await,
+            FinancialAction::Restrict(id, recurring, pause) => payment.restrict(&scope, id, recurring, pause).await,
+            FinancialAction::ServiceAccount(id) => self.business.account(&scope, id).await,
+            FinancialAction::SaveService(id, saved) => self.business.save(&scope, id, saved).await,
+            FinancialAction::PrepareP2p { request, source, target, amount } => bank.prepare(&scope, request, source, target, amount).await,
+            FinancialAction::PreparePayment { request, offer, card, merchant, amount, cadence, schedule } => payment.prepare(&scope, request, offer, card, merchant, amount, cadence, schedule).await,
+            FinancialAction::ServiceInvoice { id, request, amount } => self.business.service_offer(&scope, id, request, amount).await,
+        };
+        let mut value = result?;
+        tx.rollback().await?;
+        value["sandbox"] = json!(true);
+        value["real_money"] = json!(false);
+        Ok(value)
     }
     pub async fn revoke(&self, token: &str) -> Result<(), Error> {
         self.security.revoke_self(token).await
+    }
+    /// Native synthetic P2P only. No external bank or OIDC authority.
+    pub async fn begin_p2p_auth(&self, token: &str, op: &str, request: &str) -> Result<Value, BankError> {
+        let mut tx = self.security.ledger.begin(false).await?;
+        let (id, role) = NativeSecurity::authenticate(&mut tx, token).await?;
+        let scope = BankScope::fixture(role.customer()?, &id)?;
+        let value = self.business.payment().bank().begin_auth(&scope, request, op).await?;
+        tx.rollback().await?;
+        Ok(value)
+    }
+    pub async fn confirm_p2p_auth(&self, token: &str, challenge: &str, code: &str) -> Result<Value, BankError> {
+        let mut tx = self.security.ledger.begin(false).await?;
+        let (id, role) = NativeSecurity::authenticate(&mut tx, token).await?;
+        let scope = BankScope::fixture(role.customer()?, &id)?;
+        let value = self.business.payment().bank().confirm(&scope, challenge, code).await?;
+        tx.rollback().await?;
+        Ok(value)
+    }
+    pub async fn execute_p2p(&self, token: &str, op: &str, challenge: &str) -> Result<Value, BankError> {
+        self.business.payment().bank().execute_runtime(token, op, challenge).await
+    }
+    /// Local trusted operator reviews both cards and the full debit including fee.
+    pub async fn issue_p2p_code(&self, challenge: &str, source: &str, target: &str, total: i64) -> Result<String, BankError> {
+        self.business.payment().bank().runtime_p2p_code(challenge, source, target, total).await
     }
 }

@@ -54,3 +54,8 @@ rust-bootstrap-lock:
 	python infrastructure/rust/ci/build_gate.py --bootstrap-lock
 rust-verify:
 	python infrastructure/rust/ci/build_gate.py
+
+# Native server executable only; no Python runtime in this target.
+.PHONY: rust-native-build
+rust-native-build:
+	cd infrastructure/rust && cargo build --locked --release -p spyderpay-api --bin spyderpay-api
